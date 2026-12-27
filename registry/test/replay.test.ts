@@ -199,7 +199,10 @@ describe("the registry's replay of a skipped clean replay", () => {
     });
     assert.deepEqual(bare.reasons, ["its clean replay was skipped, not ok"]);
     const browser = await held(env, { operation: op({ name: "browser", minTier: 3 }) });
-    assert.deepEqual(browser.reasons, ["its clean replay was skipped, not ok"]);
+    assert.deepEqual(browser.reasons, [
+      "requires the browser or active trigger steps, which a plain replay cannot verify",
+      "its clean replay was skipped, not ok",
+    ]);
     // last: an op learned signed in makes the site one with a login, which holds every new op after it
     const signedIn = await held(env, { operation: op({ name: "mine", learnedLoggedIn: true }) });
     assert.equal(signedIn.reasons.length, 2);
@@ -358,4 +361,54 @@ describe("the upload funnel in GET /v1/stats", () => {
     for (const word of [secretHost, "sessionSecretCookie", "readMyInbox", "skippedOne"])
       assert.ok(!r.text.includes(word), `served ${word}`);
   });
+});
+
+test("an independent replay and fresh signed jobs for this version and install precede promotion", async () => {
+  const { env, raw } = registry({ TRY_ENABLED: "true" });
+  for (const ip of ["198.51.100.10", "192.0.2.10"]) await send(env, "GET", "/v1/search?q=example.com", { ip });
+  const uploader = install();
+  const up = await send(env, "POST", "/v1/versions", { as: uploader, body: { site, operation: op(), evidence } });
+  assert.equal(up.body.status, "candidate", up.text);
+  const hash = up.body.hash;
+  const jobs = async (as: ReturnType<typeof install>) => {
+    const r = await send(env, "GET", "/v1/verify-jobs", { as });
+    assert.equal(r.status, 200, r.text);
+    assert.match(r.headers.get("cache-control") ?? "", /no-store/);
+    return r.body.jobs;
+  };
+  const submit = async (as: ReturnType<typeof install>, nonce: string, ip: string, observedHash = hash) => {
+    const r = await send(env, "POST", "/v1/reports", {
+      as,
+      ip,
+      body: { reports: [{ hash, nonce, observedHash, tier: 1, outcome: "ok" }] },
+    });
+    assert.equal(r.status, 200, r.text);
+  };
+  const count = () => raw.prepare("SELECT count(*) n FROM reports WHERE verified=1").get()?.n;
+  assert.deepEqual(await jobs(install()), []);
+  await tick(env);
+  assert.deepEqual(seen, [{ host: "www.example.com", path: "/api/search?q=dune", cookie: undefined }]);
+  assert.deepEqual(await jobs(uploader), []);
+  const expired = install();
+  const [old] = await jobs(expired);
+  raw.exec("UPDATE verification_jobs SET expires_at='2000-01-01'");
+  await submit(expired, old.nonce, "198.51.100.1");
+  const mismatch = install();
+  const [wrong] = await jobs(mismatch);
+  await submit(mismatch, wrong.nonce, "192.0.2.1", "0".repeat(64));
+  const first = install();
+  const [job] = await jobs(first);
+  assert.equal(job.hash, hash);
+  assert.ok(job.nonce);
+  await submit(install(), job.nonce, "192.0.2.1");
+  assert.equal(count(), 0);
+  await submit(first, job.nonce, "198.51.100.1");
+  assert.equal(count(), 1);
+  assert.equal(raw.prepare("SELECT count(*) n FROM verification_jobs WHERE nonce=?").get(job.nonce)?.n, 0);
+  assert.equal(row(raw, hash).status, "candidate");
+  const second = install();
+  const [next] = await jobs(second);
+  await submit(second, next.nonce, "192.0.2.1");
+  assert.equal(count(), 2);
+  assert.equal(row(raw, hash).status, "live");
 });

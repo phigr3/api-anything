@@ -6,7 +6,7 @@ import { OperationSchema, parseSite } from "../../src/spec.js";
 import { LIMITS, vetShared } from "../../src/vet.js";
 import { search } from "../src/catalog.js";
 import worker, { type Env } from "../src/worker.js";
-import { ADMIN, evidence, install, op, registry, report, seed, send, site, upload } from "./helpers.js";
+import { ADMIN, evidence, install, op, registry, report, seed, send, site, upload, verifiedOk } from "./helpers.js";
 
 /** A site on example.net, its op on www.example.net. */
 const net = (name: string, over: Record<string, unknown> = {}) => ({
@@ -32,7 +32,7 @@ describe("reads that write, sent to review", () => {
       ...over,
     });
 
-  test("a read sent as POST is review, unless it carries only GraphQL query documents", async () => {
+  test("a POST read needs review and the reason distinguishes GraphQL query documents", async () => {
     const { env } = registry();
     const settings = await uploaded(
       env,
@@ -54,7 +54,7 @@ describe("reads that write, sent to review", () => {
         ),
       }),
     );
-    assert.equal(query.status, "candidate", JSON.stringify(query));
+    assert.deepEqual(query.reasons, ["requires a method the registry cannot replay"], JSON.stringify(query));
 
     // a persisted query names no document: it could be a mutation
     const persisted = await uploaded(
@@ -211,7 +211,7 @@ describe("reads that write, sent to review", () => {
       else assert.equal(r.status, 422, `${what}: ${r.text}`);
     }
 
-    // what stays a candidate: documents, their variables and their names, and nothing else
+    // These are valid queries held only because the registry replays GET requests.
     const queries: [string, Record<string, string>, string, unknown[]][] = [
       [
         "a named query",
@@ -247,7 +247,7 @@ describe("reads that write, sent to review", () => {
           }),
         }),
       );
-      assert.equal(r.status, "candidate", `${what}: ${JSON.stringify(r)}`);
+      assert.deepEqual(r.reasons, ["requires a method the registry cannot replay"], `${what}: ${JSON.stringify(r)}`);
     }
   });
 
@@ -378,7 +378,7 @@ describe("reads that write, sent to review", () => {
           }),
         }),
       );
-      assert.equal(r.status, "candidate", `${type}: ${JSON.stringify(r)}`);
+      assert.deepEqual(r.reasons, ["requires a method the registry cannot replay"], `${type}: ${JSON.stringify(r)}`);
     }
   });
 
@@ -575,8 +575,7 @@ describe("takeover of a live op", () => {
     const { env } = registry();
     const live = (await seed(env, { site, operations: [op()] })).body.operations[0];
     const served = async () => (await send(env, "GET", "/v1/sites/example-com")).body.operations[0];
-    const ok = (hash: string, asn: number, ip: string) =>
-      send(env, "POST", "/v1/reports", { as: install(), ip, asn, body: { reports: [{ hash, outcome: "ok" }] } });
+    const ok = (hash: string, asn: number, ip: string) => verifiedOk(env, install(), hash, ip, asn);
 
     // three keys on two ASNs: a heal claim with its own failure, then two oks
     const evil = install();
@@ -641,8 +640,8 @@ describe("takeover of a live op", () => {
   test("a site the crowd made live stays established while its only live op is degraded", async () => {
     const { env, raw } = registry();
     const first = (await send(env, "POST", "/v1/versions", { as: install(), body: upload() })).body;
-    await report(env, install(), first.hash, "ok", "198.51.100.1");
-    await report(env, install(), first.hash, "ok", "192.0.2.1");
+    await verifiedOk(env, install(), first.hash, "198.51.100.1");
+    await verifiedOk(env, install(), first.hash, "192.0.2.1");
     const served = async () => (await send(env, "GET", "/v1/sites/example-com")).body.operations;
     assert.equal((await served())[0].status, "live");
     raw.prepare("UPDATE versions SET status = 'degraded' WHERE hash = ?").run(first.hash);
@@ -670,8 +669,8 @@ describe("a site that had a live op", () => {
   test("stays established once the daily job archives its degraded op", async () => {
     const { env, raw } = registry();
     const first = (await send(env, "POST", "/v1/versions", { as: install(), body: upload() })).body;
-    await report(env, install(), first.hash, "ok", "198.51.100.1");
-    await report(env, install(), first.hash, "ok", "192.0.2.1");
+    await verifiedOk(env, install(), first.hash, "198.51.100.1");
+    await verifiedOk(env, install(), first.hash, "192.0.2.1");
     const status = () =>
       (raw.prepare("SELECT status FROM versions WHERE hash = ?").get(first.hash) as { status: string }).status;
     assert.equal(status(), "live");
@@ -836,7 +835,11 @@ describe("a version that keeps the incumbent's match and sends elsewhere", () =>
     const plain = registry().env;
     await seed(plain, { site, operations: [op()] });
     const heal = await uploaded(plain, upload({ operation: healed(op().trigger) }));
-    assert.equal(heal.status, "candidate", JSON.stringify(heal));
+    assert.deepEqual(
+      heal.reasons,
+      ["requires the browser or active trigger steps, which a plain replay cannot verify"],
+      JSON.stringify(heal),
+    );
     // the same trigger, whatever order its keys are written in
     const stepped = registry().env;
     await seed(stepped, { site, operations: [op({ trigger: { url: op().trigger.url, steps } })] });
@@ -845,7 +848,11 @@ describe("a version that keeps the incumbent's match and sends elsewhere", () =>
       url: op().trigger.url,
     };
     const same = await uploaded(stepped, upload({ operation: healed(reordered) }));
-    assert.equal(same.status, "candidate", JSON.stringify(same));
+    assert.deepEqual(
+      same.reasons,
+      ["requires the browser or active trigger steps, which a plain replay cannot verify"],
+      JSON.stringify(same),
+    );
   });
 
   test("a match that names no path or no host hides nothing", async () => {
@@ -914,7 +921,7 @@ describe("a version that keeps the incumbent's match and sends elsewhere", () =>
         '{"operationName":"Search","query":"query Search($q: String) { search(q: $q) { title author } }","variables":{"q":"dune"}}',
       ),
     );
-    assert.equal(heal.status, "candidate", JSON.stringify(heal));
+    assert.deepEqual(heal.reasons, ["requires a method the registry cannot replay"], JSON.stringify(heal));
   });
 
   test("a heal that sends the same request is a candidate, across a segment its match wildcards too", async () => {

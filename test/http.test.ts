@@ -24,6 +24,7 @@ import {
   ZstdFrames,
   zstdCodec,
 } from "../src/http.js";
+import { fetchAt, siteFetch } from "../src/proxy.js";
 import type { Session } from "../src/session.js";
 import { type Operation, OperationSchema } from "../src/spec.js";
 import type { StoredCookie } from "../src/types.js";
@@ -808,7 +809,8 @@ test("send against a local server: GET has no body, and a server that never answ
   }
 });
 
-test("send: a plain-http hop cannot replace, shadow or delete a Secure cookie", async () => {
+test("send: a plain-http hop cannot replace, shadow or delete a Secure cookie", async (t) => {
+  t.mock.method(resolver, "lookup", async () => [{ address: "93.184.215.14" }]);
   const feed = OperationSchema.parse({
     name: "feed",
     readOnly: true,
@@ -1113,6 +1115,118 @@ test("publicAddress: https to a public host whose every address is public", asyn
   }
 });
 
+test("guarded calls keep arguments on their origin through every redirect", async () => {
+  const before = resolver.lookup;
+  try {
+    resolver.lookup = async () => [{ address: "93.184.215.14" }];
+    for (const at of ["query:q", "header:x-title", "body"]) {
+      const read = op({
+        readOnly: true,
+        request: {
+          method: at === "body" ? "POST" : "GET",
+          url: "https://example.com/search?q=dune",
+          headers: {},
+          ...(at === "body" ? { body: "dune" } : {}),
+        },
+        params: [{ name: "q" }],
+        slots: [{ param: "q", at: [at] }],
+      });
+      const seen: string[] = [];
+      await assert.rejects(
+        send(read, { q: "a" }, session, {
+          publicOnly: true,
+          minIntervalMs: 0,
+          site: "books",
+          fetchImpl: async (url) => {
+            seen.push(String(url));
+            return new Response(null, {
+              status: 307,
+              headers: { location: seen.length === 1 ? "/more" : "https://other.example.com/landing?q=%2561" },
+            });
+          },
+        }),
+        /another origin.*argument|argument.*another origin/,
+      );
+      assert.equal(seen.length, 2);
+    }
+  } finally {
+    resolver.lookup = before;
+  }
+});
+
+test("a checked connection uses only its supplied address and keeps the original Host", async (t) => {
+  const local = createServer((req, res) => res.end(req.headers.host));
+  await new Promise<void>((resolve) => local.listen(0, "127.0.0.1", resolve));
+  t.after(() => local.close());
+  const host = `pinned.invalid:${(local.address() as AddressInfo).port}`;
+  const r = await fetchAt(siteFetch, `http://${host}/`, { redirect: "manual" }, ["127.0.0.1"]);
+  assert.equal(await r.text(), host);
+});
+
+test("checked sends pass a connection dispatcher on the first request, on retries and on redirects", async () => {
+  const before = resolver.lookup;
+  try {
+    let calls = 0;
+    const seen: unknown[] = [];
+    resolver.lookup = async () => [{ address: ++calls <= 2 ? "93.184.215.14" : "127.0.0.1" }];
+    const read = op({
+      readOnly: true,
+      request: { method: "GET", url: "https://example.com/start" },
+      params: [],
+      slots: [],
+    });
+    const result = await send(read, {}, session, {
+      site: "books",
+      minIntervalMs: 0,
+      publicOnly: true,
+      fetchImpl: async (_url, init) => {
+        const dispatcher = (init as { dispatcher?: unknown }).dispatcher;
+        assert.ok(dispatcher);
+        seen.push(dispatcher);
+        if (seen.length === 1) throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+        if (seen.length === 2)
+          return new Response(null, { status: 302, headers: { location: "https://other.example.com/next" } });
+        return new Response("ok");
+      },
+    });
+    assert.equal(result.body, "ok");
+    assert.equal(calls, 2);
+    assert.equal(new Set(seen).size, 3);
+  } finally {
+    resolver.lookup = before;
+  }
+});
+
+test("a guarded redirect with no usable DNS result sends nothing to the next host", async () => {
+  const before = resolver.lookup;
+  try {
+    const read = op({
+      readOnly: true,
+      request: { method: "GET", url: "https://example.com/start" },
+      params: [],
+      slots: [],
+    });
+    for (const answers of [[], [{ address: "0:0:0:0:0:ffff:7f00:1" }]]) {
+      resolver.lookup = async () => answers;
+      let sent = 0;
+      await assert.rejects(
+        send(read, {}, session, {
+          site: "books",
+          minIntervalMs: 0,
+          fetchImpl: async () => {
+            sent++;
+            return new Response(null, { status: 302, headers: { location: "https://other.example.com/next" } });
+          },
+        }),
+        /does not resolve|private address/,
+      );
+      assert.equal(sent, 1);
+    }
+  } finally {
+    resolver.lookup = before;
+  }
+});
+
 test("a filled URL past the URL guardrail is refused as input, naming the widest arg, before any send", () => {
   const search = op({
     name: "search",
@@ -1152,7 +1266,8 @@ test("a direct HTTPS handshake failure reports TLS without the raw cause or URL"
   }
 });
 
-test("a failed follow-up to a redirected write says the original write may have run", async () => {
+test("a failed follow-up to a redirected write says the original write may have run", async (t) => {
+  t.mock.method(resolver, "lookup", async () => [{ address: "93.184.215.14" }]);
   const write = OperationSchema.parse({
     name: "save",
     request: { method: "POST", url: "https://origin.example/write" },

@@ -577,10 +577,13 @@ run closes at that moment, and Playwright keeps that failure for the life of the
 browser takes no more guarded runs: it is closed when the runs in it end, and the guarded one starts
 in a new browser, once. Service workers are blocked in the profile, since their fetches bypass routing (a
 dedicated worker's are routed). Not covered: a shared worker's writes (see Browser below). The op is learned from the intercepted
-request. A read's tier-3 trigger also aborts unsafe requests other than the op's own once its steps
-run, so a spec that says "read" can't write. The op's own request is one with the method of the op's
-request that its `match` covers: a GET or HEAD read has none, whatever its match names (seen: a read
-whose match was `{host}` alone let out every POST and DELETE its click steps sent to that host).
+request. An active trigger from a shared or MCP-learned read needs `allowWrites` before
+a tier-3 call or recapture opens the page. A soft navigation can click a link. Any step except a
+wait can also cause a write. After an interaction the guard blocks socket sends and unrelated
+GET, HEAD and OPTIONS requests, including image loads. It checks the read's method, match,
+origin, path, fixed query fields and caller arguments before the request leaves. A local spec's
+own navigation may load a document and its resources. Unsafe methods still need the op's own
+method and match, so a GET read can never exempt a POST or DELETE.
 Someone else's (a spec with `shared`) must also be the op's request, since the match is its
 author's text (seen: a POST read whose match was `{host}` let out a REST delete, a submitted form,
 a persisted mutation, a multipart mutation and a `_method=DELETE` on that host, on another port and
@@ -1143,10 +1146,13 @@ Each tier reads an event-stream answer to its end or to the bounds of Streamed a
 extraction), never longer, so a stream that never ends cannot hold a call or an MCP server: the
 answer is what arrived, with `truncated` saying which bound stopped it.
 
-At tier 1, a redirect to a hostname other than the request's original hostname is refused if the
-target is local or private, by address or by local DNS lookup. This also applies to ordinary local
-specs; same-host redirects still work. This check does not pin DNS for the connection or check the
-proxy's own DNS, and does not apply to browser tiers. Public-only calls keep their separate checks.
+Tier 1 resolves every public-only request and every redirect away from a local spec's
+original host. It refuses failed or empty lookups and any result containing a private address.
+An isolated dispatcher connects only to those addresses and checks the actual peer. The Host
+header, TLS name and certificate checks use the original hostname. A local spec may still
+redirect within its original host. A parameterized public-only request, including a lookup,
+keeps its origin across the entire redirect chain at tiers 1 and 2. A redirect could copy,
+encode or transform any value the caller supplied.
 
 One redirect policy, for tiers 1 and 2 (`nextHop`). A write follows no redirect that would send it
 again (see writes above), so a write behind a 307/308 fails where it worked before. A request is taken
@@ -1861,7 +1867,7 @@ not a way past a bot wall: a wall seen through a proxy still answers `blocked`, 
   the guest-cookie probe of `login`/`share` and the browserless rescan use `siteFetch` (undici's own
   `fetch`, never Node's built-in `fetch` with an npm-undici dispatcher, which breaks when the two
   versions drift, and never `setGlobalDispatcher`, which would route registry traffic too). A
-  plain-http request goes to the proxy whole (`proxyTunnel: false`), as Chrome sends it: a stock Squid
+  plain-http request without a DNS pin goes to the proxy whole (`proxyTunnel: false`), as Chrome sends it: a stock Squid
   refuses CONNECT to port 80. The proxy's credentials go as our own `Proxy-Authorization`, so a
   username with an empty password (an API-key proxy) works at tier 1 as in Chrome. Chrome gets
   Playwright's `proxy` launch option, so tiers 2 and 3, learning, heals' recaptures and `login
@@ -1889,10 +1895,10 @@ not a way past a bot wall: a wall seen through a proxy still answers `blocked`, 
   names `localhost,127.0.0.1,[::1]` without `<-loopback>`.) Malformed CIDR entries are rejected when
   the variable is read; `API_ANYTHING_CDP` may be set alongside `API_ANYTHING_PROXY` (tier 1 uses
   the proxy while the attached browser uses its own network).
-- The private-address guard still runs before every request and redirect hop of a public-only op,
-  but with a proxy set it only covers what this machine's DNS returns: `badAddress` already refuses
-  IP literals and single-label names, and a public name the proxy's resolver maps to an address on
-  its own network is not caught. A proxy you do not run sees every host you call.
+- For a checked tier-1 destination, the proxy receives a CONNECT request for a validated IP
+  address even for HTTP. A proxy that refuses that tunnel fails the call. The inner request keeps
+  the original HTTP authority and TLS server name. Guest probes and guarded rescan requests
+  use the same transport. Browser connections use the browser's own resolver.
 - Plain http through the proxy would show it the session: over https it sees only the host. A
   proxied `http://` request that carries a session (a Cookie header, a resolving `cookie:` or
   `session:` ref; for tier 3, any address its trigger opens while the jar holds the site's cookies)
@@ -2374,9 +2380,8 @@ localhost server that counts connections and runs each path with local-only on: 
 
 **The catalog's requests to a site.** The service never calls a site for an install: every call runs
 on the user's machine, from its address and with its sessions, which is what lets the ladder reach sites
-that block datacenters. The Worker sends two requests of its own, a visitor's try and a replay of an
-upload that lacked one. Neither counts as a report. docs/REGISTRY.md has their rules, under "Trying an op
-from the catalog" and "Replaying a skipped clean replay".
+that block datacenters. The Worker can also run a visitor's try or replay an eligible upload.
+Neither counts as a report. See "Trying an op from the catalog" and "Registry replay" in docs/REGISTRY.md.
 
 **The one question, asked once.** A plugin install, `claude mcp add` or `npm -g` never runs setup, so
 `learn_site` asks the same question the first time it reaches the share step (the holdout answered and
@@ -2415,6 +2420,8 @@ local rules below are defense in depth on top of that.
   package and is trusted as its code is: it keeps rescan.
 - *A shared spec heals by recapture only.* A rescan sends a token it found in the site's own pages to
   the op's request URL before any check, and the spec chose that URL.
+- During a parameterized shared trigger, a redirect must stay on the origin that started its
+  chain. This applies to the opening document and data requests before any steps run.
 - *A shared spec's trigger run keeps a redirect of the op's own request on its site.* `readGuard`
   lets an unsafe redirect hop of the op's own request through on any origin (a signed read checked
   elsewhere with a 307); for a shared spec, a hop to another site is aborted, before the steps run too.
@@ -2545,16 +2552,14 @@ the spec and the notes (skipping pull's `shared` record and each op's `version`)
 carry for anyone to read (Maps, Firebase, YouTube), so it is a question for the reviewer, not a refusal.
 
 **What the rules do not cover.** A read sent as GET or as a non-GraphQL POST can still change
-something; trigger steps can click what the page lets them before `readGuard` acts on the page's own
-unsafe requests, and page script at tier 2 and 3 sends what it likes with the browser's cookies; the
+something. The page itself may act during load with the browser's cookies. The
 regex rule catches the common catastrophic shapes and is no bound on run time (a pair of bounded
 repeats, `[a-z]{1,200}[a-z]{1,200}`, passes, and so does a pair without a bound that a character
 sits between, `.*a.*`: each costs the square of a long value's length), and the selector rule lowers
 a selector's cost without bounding it (four `~` steps over a list cost the fourth power of its
 length);
-what a hostname resolves to is checked at tiers 1 and 2 only, and fetch (Node's or Chrome's) resolves it
-again when it connects, so a DNS answer that changes in between (rebinding) is not caught, and tier 3
-navigation is not checked at all; shared workers are not guarded (see Browser).
+tier 2 checks the host but Chrome resolves it again at connection time. Tier 3 uses Chrome's
+own resolution. Shared workers are outside the guard (see Browser).
 
 **Versions.** Each op the registry serves is a version, named by the SHA-256 of its site's name and
 the canonical op (`versionHashText`: keys sorted, `learnedAt` left out). A local op records the
@@ -2877,8 +2882,12 @@ takes each candidate's op from the job, which carries the version and its site's
 `GET /v1/sites/<site>` serves only each op's best (used only when it hashes to the job's hash; a
 registry that sends none is asked `GET /v1/sites/<site>`, matched by hash; not installed, held to the
 shared rules), calls it with the job's args through `cleanCall` with `publicOnly` (https to public
-addresses only, every hop, as above), never with the user's sessions, and reports the outcome. A
-candidate with `minTier` above 1 is skipped: plain HTTP would fail it whether it works or not, and the
+addresses only, every hop, as above), never with the user's sessions, and reports the outcome.
+The registry replays eligible versions before issuing jobs. Each job carries a single-use nonce
+bound to this install and version for one hour. The client recomputes the operation hash and
+reports it as `observedHash` with that nonce. Unbound reports count toward usage statistics.
+Only verified successes count toward automatic promotion.
+A candidate with `minTier` above 1 is skipped: plain HTTP would fail it whether it works or not, and the
 report would count against it. The calls go from the user's IP address, which the verification question says.
 At most 20 a day (`~/.api-anything/verify-jobs.json`), checked before the registry is asked; a round stops
 when the client goes away. The same file holds when to ask next (`nextAsk`), set 15 minutes ahead under its
@@ -3449,8 +3458,8 @@ independent alternative.
   an operation only by learning its own page again). Nothing is captured, sent or saved either way. A new site's default name is a site this machine has on
   that host, else the name the registry already serves its registrable domain under (`sharedName`, a
   search for the domain; a seed keeps its own name, goodreads.com is `goodreads`, and a new op under a
-  parallel name would go to review), else what the registry names a new site: the domain with dots as
-  dashes (`slugOf`: crates.io is `crates-io`). A local site goes up under its own name when it is pulled
+  parallel name would go to review), else the registry slug. A two-label domain with a hyphen-free
+  suffix uses one dash (`crates-io`). Other domains keep their dots (`example.co.uk`). A local site goes up under its own name when it is pulled
   or bundled or the registry serves its domain under that name, else under the slug (`registryName`,
   `uploadName`, asked only when something may go up), and the share outcome's `as` names it. `find_sites` shows every match's `domain`, local or the registry's; its description and
   `next`, `call_operation`'s description and the skill tell the agent to check it is the site the user
@@ -3714,7 +3723,10 @@ independent alternative.
     session, 8 unless `--max-concurrent` says otherwise. A new job takes its permits before it
     starts and holds them until its work settles, not until the HTTP answer says `pending`, since
     the call is still running then. Joining a running job takes none. A batch takes one per call
-    it runs at once (its concurrency, at most the limit). With none free the call is refused at
+    it runs at once (its concurrency, at most the limit). A server's `run_program` takes one permit
+    and runs one read at a time across all sites, including installation and cache access. When the
+    program ends, pending reads are discarded and the running read settles before the permit returns.
+    Local CLI programs keep their per-site parallelism. With none free the call is refused at
     once, before anything runs: REST answers HTTP 429 with a call result `{ok: false, class:
     "rate", reason: "server busy", retryAfterMs}`, MCP the same as the tool's answer. A queue
     instead would hold a request past its client's timeout, and the client would send it again.

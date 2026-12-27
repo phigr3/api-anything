@@ -202,9 +202,7 @@ const KEEP_ALIVE_MS = 30_000;
 
 let agent: { href: string; dispatcher: InstanceType<Undici["ProxyAgent"]> } | undefined;
 
-async function dispatcherFor(cfg: ProxyConfig) {
-  if (agent?.href === cfg.url.href) return agent;
-  const ProxyAgent = (await loadUndici()).proxyAgent();
+function proxyOptions(cfg: ProxyConfig) {
   // built from our variable alone: undici's own reading of HTTPS_PROXY is never used, and nothing is global
   // proxyTunnel false: a plain-http request goes to the proxy whole, as Chrome sends it (a stock Squid
   // refuses CONNECT to port 80); a session never goes that way (`refuseCleartext`). The token is ours,
@@ -214,16 +212,13 @@ async function dispatcherFor(cfg: ProxyConfig) {
     ? `Basic ${Buffer.from(`${decodeURIComponent(username)}:${decodeURIComponent(password)}`).toString("base64")}`
     : undefined;
   const uri = `${cfg.url.protocol}//${cfg.url.host}`;
-  agent = {
-    href: cfg.url.href,
-    dispatcher: new ProxyAgent({
-      uri,
-      proxyTunnel: false,
-      ...(token ? { token } : {}),
-      // each proxied call also pays CONNECT and a second TLS handshake: its idle connection is worth more
-      keepAliveTimeout: KEEP_ALIVE_MS,
-    }),
-  };
+  return { uri, proxyTunnel: false, ...(token ? { token } : {}), keepAliveTimeout: KEEP_ALIVE_MS };
+}
+
+async function dispatcherFor(cfg: ProxyConfig) {
+  if (agent?.href === cfg.url.href) return agent;
+  const ProxyAgent = (await loadUndici()).proxyAgent();
+  agent = { href: cfg.url.href, dispatcher: new ProxyAgent(proxyOptions(cfg)) };
   return agent;
 }
 
@@ -351,6 +346,58 @@ const rawZstd = new WeakSet<Response>();
 
 export const hasRawZstd = (response: Response): boolean => rawZstd.has(response);
 
+// A proxy connects on our behalf. Give it only the literal address that passed the check.
+const pin = Symbol("approved address");
+type PinnedInit = RequestInit & { dispatcher: Dispatcher; [pin]: string };
+
+/** A separate pool for a checked hop: never reuse a socket opened before this DNS check.
+ * Node still sees the original hostname for Host, SNI and certificate verification. */
+export async function fetchAt(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  addresses?: string[],
+): Promise<Response> {
+  if (!addresses) return fetchImpl(url, init);
+  if (!addresses.length) throw new Error("no approved address for this request");
+  const { Agent, buildConnector } = await loadUndici();
+  const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
+  const peers = new BlockList();
+  const approved = addresses.map((address) => {
+    const family = isIP(address);
+    if (!family) throw new Error("invalid approved address");
+    peers.addAddress(address, family === 6 ? "ipv6" : "ipv4");
+    return { address, family };
+  });
+  const connect = buildConnector({
+    lookup: (_name, options, cb) => {
+      if (options.all) cb(null, approved);
+      else cb(null, approved[0]!.address, approved[0]!.family);
+    },
+  });
+  const dispatcher = new Agent({
+    connect(options, done) {
+      if (options.hostname !== host) return done(new Error("unexpected connection host"), null);
+      connect(options, (err, socket) => {
+        if (err) return done(err, null);
+        const remote = socket.remoteAddress;
+        if (!remote || !peers.check(remote, isIP(remote) === 6 ? "ipv6" : "ipv4")) {
+          socket.destroy();
+          return done(new Error("the peer was not in the approved DNS result"), null);
+        }
+        done(null, socket);
+      });
+    },
+  });
+  try {
+    const options: PinnedInit = { ...init, dispatcher, [pin]: approved[0]!.address };
+    return await fetchImpl(url, options);
+  } finally {
+    // close waits for the body to drain. The caller reads or cancels it after we return.
+    void dispatcher.close().catch(() => {});
+  }
+}
+
 /**
  * `fetch` for a site: through the proxy when one is set and the host does not bypass it, over the
  * process's own connections otherwise. Registry and report traffic call
@@ -363,14 +410,30 @@ export async function siteFetch(input: string | URL | Request, init?: RequestIni
   const url = String(input);
   const cfg = proxyConfig();
   const proxy = cfg && proxied(url, cfg) ? cfg : undefined;
+  const pinned = init && pin in init ? (init as PinnedInit) : undefined;
   if (proxy) refuseCleartext(url, hasCookie(init?.headers) || carriesCredentialShape(url, init), proxy);
   const undici = await loadUndici();
   // Keep callers' fetch injection working for tests and library users; normal traffic uses packaged Undici.
   if (!proxy && globalThis.fetch !== nativeFetch) {
     return (await globalThis.fetch(url, init)) as Response;
   }
-  if (!proxy) direct ??= new undici.Agent(longLived ? { keepAliveTimeout: KEEP_ALIVE_MS } : {});
-  const dispatcher = proxy ? (await dispatcherFor(proxy)).dispatcher : direct!;
+  if (!proxy && !pinned) direct ??= new undici.Agent(longLived ? { keepAliveTimeout: KEEP_ALIVE_MS } : {});
+  let tunnel: InstanceType<Undici["ProxyAgent"]> | undefined;
+  let dispatcher: Dispatcher;
+  if (proxy && pinned) {
+    // Use CONNECT even for HTTP. A forwarded request can be routed by Host and resolved again.
+    // Fetch strips Host, so set the original authority at dispatch, after Fetch has prepared the headers.
+    const dest = new URL(url);
+    const { hostname, host } = dest;
+    const address = pinned[pin];
+    dest.hostname = isIP(address) === 6 ? `[${address}]` : address;
+    const ProxyAgent = undici.proxyAgent();
+    tunnel = new ProxyAgent({ ...proxyOptions(proxy), proxyTunnel: true, requestTls: { servername: hostname } });
+    dispatcher = tunnel.compose(
+      (dispatch) => (opts, handler) =>
+        dispatch({ ...opts, origin: dest.origin, headers: { ...opts.headers, host } }, handler),
+    );
+  } else dispatcher = proxy ? (await dispatcherFor(proxy)).dispatcher : (pinned?.dispatcher ?? direct!);
   // Fetch uses Z_SYNC_FLUSH at EOF, accepting a cut gzip member as a complete
   // response. Decode upstream so a partial body never reaches the recipe.
   const method = init?.method ?? "GET";
@@ -407,5 +470,7 @@ export async function siteFetch(input: string | URL | Request, init?: RequestIni
         cause: { code: err.cause?.code }, // the message is the proxy's, shown above without its credentials
       },
     );
+  } finally {
+    if (tunnel) void tunnel.close().catch(() => {});
   }
 }

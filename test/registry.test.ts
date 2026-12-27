@@ -2895,18 +2895,22 @@ test("someone else's spec sends only to public addresses: a redirect into the ne
     assert.deepEqual(urls, ["https://news.example.com/api/search?q=cats"], `${location} was never fetched`);
   }
 
+  // A parameterized read is refused even before resolving a different origin.
+  // Check DNS separately with an operation without parameters.
+  share(spec({}, { params: [], slots: [], trigger: { url: "https://news.example.com/" } }));
+  await pull("demo");
   // a public name that resolves to a private address, first or after a redirect
   const lookup = resolver.lookup;
   try {
     resolver.lookup = async (host) => [{ address: host === "news.example.com" ? "93.184.215.14" : "10.0.0.7" }];
     urls.length = 0;
-    const hop = await call("demo", "search", { q: "cats" }, opts(redirectTo("https://intranet.example.org/x")));
+    const hop = await call("demo", "search", {}, opts(redirectTo("https://intranet.example.org/x")));
     assert.match(hop.reason ?? "", /resolves to the non-public address 10\.0\.0\.7/);
     assert.equal(urls.length, 1);
 
     resolver.lookup = async () => [{ address: "93.184.215.14" }, { address: "::ffff:127.0.0.1" }];
     urls.length = 0;
-    const first = await call("demo", "search", { q: "cats" }, opts(redirectTo("https://x.example.org/")));
+    const first = await call("demo", "search", {}, opts(redirectTo("https://x.example.org/")));
     assert.equal(first.ok, false);
     assert.match(first.reason ?? "", /not sending search: .*non-public address ::ffff:127\.0\.0\.1/);
     assert.equal(first.write, undefined);
@@ -2977,6 +2981,28 @@ test("a local search match shows the domain its operations call, like a registry
   const r = await search("news.example.com", { local: [loadSite("news")!.site] });
   assert.equal(r.matches[0]?.site, "news");
   assert.equal(r.matches[0]?.domain, "example.com");
+});
+
+test("active triggers of shared reads require authorization on calls and recaptures", async () => {
+  for (const action of [
+    { steps: [{ action: "click", selector: "button" }] },
+    { softFrom: "https://news.example.com/" },
+  ]) {
+    const paged = spec({}, { minTier: 3, trigger: { url: "https://news.example.com/search?q={q}", ...action } });
+    fake.sites.set("demo", served(paged, undefined, "live"));
+    await pull("demo");
+    for (const run of [call, heal]) {
+      const result = await run(
+        "demo",
+        "search",
+        { q: "cats" },
+        { minIntervalMs: 0, fetchImpl: async () => assert.fail("no request") },
+      );
+      assert.equal(result.ok, false);
+      assert.equal(result.class, "refused", JSON.stringify(result));
+      assert.match(result.reason ?? "", /allowWrites/, JSON.stringify(result));
+    }
+  }
 });
 
 test("an unconfirmed candidate an agent pulled never runs in the browser profile: a call that needs tier 3 says a human's pull allows it", async () => {

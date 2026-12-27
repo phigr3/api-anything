@@ -33,7 +33,7 @@ import {
 } from "./filter.js";
 import { ExportError } from "./format.js";
 import { PROFILE_HINT } from "./heal.js";
-import { publicAddress } from "./http.js";
+import { checkedHost } from "./http.js";
 import { localOnlyOff } from "./identity.js";
 import { type Job, Jobs, type Permits } from "./jobs.js";
 import { keptPrograms } from "./kept-programs.js";
@@ -1315,6 +1315,7 @@ export function createToolset({
     ...(saveDir !== undefined ? { saveDir } : {}),
     // a server that allows so many calls at once counts a program as one
     width: permits ? 1 : SITE_WIDTH,
+    serial: !!permits,
   });
   server.registerTool(
     "run_program",
@@ -1659,7 +1660,7 @@ async function importLogin(t: ReturnType<typeof resolveLoginTarget>, publicOnly:
   }
   let imported: Awaited<ReturnType<typeof importSession>>;
   try {
-    const refuse = publicOnly ? publicAddress : undefined;
+    const refuse = publicOnly ? checkedHost : undefined;
     const guest = await knownGuests(t.site, t.url, t.loginCookies, undefined, refuse);
     imported = await importSession(t.site, t.url, { loginCookies: t.loginCookies, profile: source, guest });
   } catch (e) {

@@ -1,10 +1,10 @@
 /** What an uploaded or seeded version must pass, and what makes one `review`. docs/REGISTRY.md "Trust". */
 import { z } from "zod";
 import { slotRefs, walk } from "../../src/codec.js";
-import { siteOf } from "../../src/domain.js";
+import { siteOf, slugOf } from "../../src/domain.js";
 import { type Evidence, requestSig, type SiteContext, triggerSig, versionHashText } from "../../src/registry-api.js";
-import { type Operation, OperationSchema, SiteSchema } from "../../src/spec.js";
-import { DOCUMENT_AT, uploadProblems, vetShared, WHOLE_BODY, writesGraphql } from "../../src/vet.js";
+import { activeTrigger, type Operation, OperationSchema, SiteSchema } from "../../src/spec.js";
+import { DOCUMENT_AT, LIMITS, uploadProblems, vetShared, WHOLE_BODY, writesGraphql } from "../../src/vet.js";
 import { sha256Hex } from "./auth.js";
 
 export const HASH = z.string().regex(/^[0-9a-f]{64}$/);
@@ -13,16 +13,16 @@ const NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 export const SiteContextSchema = z.object({
   name: z.string().regex(NAME, "site name must be lower-case letters, digits, . _ -, at most 64"),
-  domain: z.string(),
-  baseUrl: z.string(),
+  domain: z.string().max(253),
+  baseUrl: z.string().max(2048),
   displayName: z.string().max(100).optional(),
-  description: z.string().optional(),
+  description: z.string().max(LIMITS.text).optional(),
   loginCookies: z.array(z.string().max(200)).max(50).optional(),
   pace: z
     .object({ minIntervalMs: z.number().optional(), perHour: z.number().optional(), burst: z.number().optional() })
     .strict()
     .optional(),
-  notes: z.string().optional(),
+  notes: z.string().max(LIMITS.notes).optional(),
 });
 
 /**
@@ -106,13 +106,45 @@ function offSite(op: Operation, domain: string): string[] {
   return [...new Set(hosts.filter((h) => siteOf(h) !== domain))];
 }
 
-/** The only name a new site may take: its registrable domain with dots as dashes (crates.io: crates-io). */
-export const nameOf = (domain: string) => domain.replace(/\./g, "-");
+/** A URL embedded in a URL or an argument template can name a different destination.
+ * Decode only URL syntax, including repeated escaping. Excessive nesting goes to review. */
+function nestedDestination(op: Operation): boolean {
+  const nested = (text: string) => {
+    for (let i = 0; i < 8; i++) {
+      if (/(?:https?:|[\\/]{2})/i.test(text.replace(/[\t\r\n]/g, ""))) return true;
+      const decoded = text.replace(/%([a-f\d]{2})/gi, (_, hex: string) =>
+        String.fromCharCode(Number.parseInt(hex, 16)),
+      );
+      if (decoded === text) return false;
+      text = decoded;
+    }
+    return true;
+  };
+  const urls = [
+    op.request.url,
+    op.trigger.url,
+    op.trigger.softFrom,
+    ...(op.trigger.steps ?? []).map((s) => (s.action === "goto" ? (s.value ?? s.selector) : undefined)),
+    ...op.slots.map((s) => s.from?.request.url),
+  ];
+  return (
+    urls.some((url) => {
+      if (!url) return false;
+      const u = new URL(url);
+      return nested(u.pathname.slice(1) + u.search + u.hash);
+    }) ||
+    [...op.slots, ...op.slots.flatMap((s) => s.from?.slots ?? [])].some((s) => s.template && nested(s.template)) ||
+    op.params.some((p) => typeof p.default === "string" && nested(p.default))
+  );
+}
+
+export const nameOf = slugOf;
 
 /** Why a new site may not take this name. Unique by construction: no site can take another's brand. */
 export function nameRefusal(name: string, domain: string): string | undefined {
   const want = nameOf(domain);
   if (name === want) return undefined;
+  if (want === domain) return `a new site on ${domain} must keep its full domain as its name`;
   return `a new site's name is its domain ${domain} with dots as dashes: ${want}, not ${name}`;
 }
 
@@ -196,10 +228,14 @@ export function reviewReasons(
   if (off.length) reasons.push(`sends to or opens ${off.join(", ")}, off its site ${site.domain}`);
   if (op.learnedLoggedIn || evidence.learnedLoggedIn) reasons.push("learned while signed in");
   if (!op.readOnly) reasons.push("a write");
+  if (op.readOnly && (op.minTier > 1 || activeTrigger(op.trigger)))
+    reasons.push("requires the browser or active trigger steps, which a plain replay cannot verify");
+  if (nestedDestination(op)) reasons.push("contains a nested URL in a request, trigger or argument template");
   // a "read" that changes something, run by every caller's client with their cookies, is a write by proxy
   const method = op.request.method.toUpperCase();
   if (op.readOnly && method !== "GET" && method !== "HEAD" && !(method === "POST" && graphqlQuery(op)))
     reasons.push(`a read sent as ${method}${method === "POST" ? ", not a GraphQL query" : ""}`);
+  else if (op.readOnly && method !== "GET") reasons.push("requires a method the registry cannot replay");
   const lookupSlots = op.slots.flatMap((s) => s.from?.slots ?? []);
   const refs = [...new Set([...op.slots, ...lookupSlots].flatMap(slotRefs))];
   if (refs.length) reasons.push(`sends the caller's own ${refs.join(", ")}`);
@@ -228,8 +264,8 @@ export function reviewReasons(
       reasons.push("its trigger differs from the live version's, under the same request");
   }
   if (op.public?.length) reasons.push(`lists public values: ${op.public.join(", ")}`);
-  // blocked: a bot wall answered the cookie-free replay, so the data is public behind it
-  if (evidence.cleanReplay !== "ok" && evidence.cleanReplay !== "blocked") reasons.push(cleanReplayReason(evidence));
+  // A wall does not establish that the data behind it is public.
+  if (evidence.cleanReplay !== "ok") reasons.push(cleanReplayReason(evidence));
   // the export scan's heuristics: a JWT, a bearer, a long blob; they misfire, so a maintainer looks
   const spec = SiteSchema.parse({ name: site.name, baseUrl: site.baseUrl, operations: [op] });
   for (const w of vetShared(spec).warnings) if (w.startsWith("$")) reasons.push(w);

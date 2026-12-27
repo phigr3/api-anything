@@ -135,6 +135,9 @@ export const TriggerSchema = z.object({
   companions: z.array(MatchSchema).optional(),
 });
 
+/** A soft navigation can click an existing link, even when there are no explicit steps. */
+export const activeTrigger = (t: Trigger) => !!t.softFrom || !!t.steps?.some((s) => s.action !== "wait");
+
 function validRegex(p: string): boolean {
   try {
     new RegExp(p);

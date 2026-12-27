@@ -29,7 +29,7 @@ export type Outcome = "ok" | "fail" | "wrong" | "auth" | "blocked" | "rate" | "i
 /** What a site is, shared by all its operations. A site's name is bound to its domain by the first upload. */
 export interface SiteContext {
   /**
-   * the site's short name, as `safeName` allows. A new site's is its domain with dots as dashes
+   * the site's short name, as `safeName` allows. A new site's name comes from `slugOf`
    * (crates-io); a maintainer's seed may pick another (goodreads, google-flights)
    */
   name: string;
@@ -56,9 +56,8 @@ export interface Evidence {
   clientVersion: string;
   learnedLoggedIn: boolean;
   /**
-   * the op replayed with no cookies and no session values at all. ok: it is public. blocked: a bot wall
-   * answered (an Anubis or Cloudflare page): public data behind a wall, which each caller's browser tier
-   * passes on its own, so it counts as public too.
+   * The uploader's account of a replay with no cookies or session values.
+   * Only the registry can supply registryReplay. A blocked request proves no access.
    */
   cleanReplay: "ok" | "blocked" | "failed" | "skipped";
   /** a call with args used as neither example */
@@ -147,7 +146,7 @@ export interface UploadResult {
   /** sha256 hex of the canonical operation (see `versionHash`) */
   hash: string;
   status: Status;
-  /** the same version was already there: this upload counted as a confirmation */
+  /** the version already existed and the upload counted as ordinary usage */
   duplicate: boolean;
   /** why it is `review`, or why it was refused (then the HTTP status is 4xx) */
   reasons?: string[];
@@ -249,6 +248,9 @@ export interface SearchAnswer {
 export interface Report {
   hash: string;
   outcome: Outcome;
+  /** A verification job's one-time challenge and the hash computed over the operation that ran. */
+  nonce?: string;
+  observedHash?: string;
   tier?: 1 | 2 | 3;
   ms?: number;
 }
@@ -270,6 +272,7 @@ export const MAX_EVENT_COUNT = 50;
 /** GET /v1/verify-jobs?limit= (signed): candidates this install has not reported, with the args to call them with */
 export interface VerifyJob {
   hash: string;
+  nonce?: string;
   site: string;
   op: string;
   args: Record<string, unknown>;

@@ -109,6 +109,8 @@ export async function verifyCandidates(
       const c = await candidate(job, sites, o.signal).catch(() => undefined);
       // a site that said stop (a limit, a block) is left alone here too
       if (!c?.op.readOnly || c.op.minTier > 1 || cooling(c.site, c.op.name)) continue;
+      const observedHash = createHash("sha256").update(versionHashText(c.site, c.op)).digest("hex");
+      if (job.nonce && observedHash !== job.hash) continue;
       if (!spend(o.now ?? new Date())) break;
       const fetchImpl = o.fetchImpl ?? siteFetch;
       const r = await cleanCall(c.op, job.args ?? {}, {
@@ -120,7 +122,14 @@ export async function verifyCandidates(
       ran++;
       // the site's consent step answered, not the candidate: nothing to report about the version
       const outcome = r.wall ? undefined : outcomeOf(r.class);
-      if (outcome) queueReport({ hash: job.hash, outcome, tier: 1, ms: r.ms });
+      if (outcome)
+        queueReport({
+          hash: job.hash,
+          outcome,
+          tier: 1,
+          ms: r.ms,
+          ...(job.nonce ? { nonce: job.nonce, observedHash } : {}),
+        });
     }
   } catch {
     // the registry could not be reached, or the home cannot be written: a later round asks again

@@ -57,6 +57,8 @@ export interface ProgramDeps {
   saveDir?: string;
   /** how many signed-out reads of one site run at once */
   width: number;
+  /** One permit covers the whole program, including installation and outstanding calls. */
+  serial?: boolean;
 }
 
 export function programRunner(deps: ProgramDeps) {
@@ -165,7 +167,26 @@ export function programRunner(deps: ProgramDeps) {
       again.add(key);
       return reuse(key, ask, () => plain && signedOutRead(site, op), first);
     };
-    const r = await runProgram(code, read, {}, input).finally(() => turns.close());
+    // A server job owns one permit across all sites. A program may finish without
+    // awaiting its reads, so drop the queue and drain the active one before returning it.
+    let settled = Promise.resolve();
+    let closed = false;
+    const serial: Read = (...args) => {
+      const next = settled.then(() => {
+        if (closed) throw new Error("the program had ended: this read was not sent");
+        return read(...args);
+      });
+      settled = next.then(
+        () => {},
+        () => {},
+      );
+      return next;
+    };
+    const r = await runProgram(code, deps.serial ? serial : read, {}, input).finally(() => {
+      closed = true;
+      turns.close();
+      return settled;
+    });
     const about = {
       ...(r.log.length ? { log: r.log } : {}),
       ...(healed.length ? { healed } : {}),

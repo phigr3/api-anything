@@ -21,7 +21,7 @@ import {
 import { isHtmlType } from "./extract.js";
 import { answersFile, fileCap } from "./files.js";
 import { matches } from "./match.js";
-import { CleartextRefused, hasRawZstd, refuseCleartext, siteFetch } from "./proxy.js";
+import { CleartextRefused, fetchAt, hasRawZstd, refuseCleartext, siteFetch } from "./proxy.js";
 import { credentialName, SESSION_HEADER } from "./secrets.js";
 import { cookieHeaderFor, cookieValue, insecureSet, parseSetCookie, type Session } from "./session.js";
 import type { Match, Operation, Param, Request } from "./spec.js";
@@ -180,10 +180,9 @@ export function privateAddress(ip: string): boolean {
       a >= 224
     );
   }
-  if (!isIPv6(ip)) return true;
-  const h = ip.toLowerCase().replace(/^\[|\]$/g, "");
-  const tail = /^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/.exec(h)?.[1];
-  if (tail) return privateAddress(tail);
+  if (!isIPv6(ip) || ip.includes("%")) return true;
+  // Normalize expanded, mixed and compressed spellings before matching embedded IPv4.
+  const h = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
   const hex = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
   if (hex) {
     const n = (Number.parseInt(hex[1]!, 16) << 16) | Number.parseInt(hex[2]!, 16);
@@ -194,16 +193,16 @@ export function privateAddress(ip: string): boolean {
   return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00;
 }
 
-/**
- * Why a public-only request may not go to `url`, or undefined when it may: `badAddress`, then every
- * address the host resolves to. ponytail: fetch resolves the host again when it connects, so a DNS
- * answer that changes in between (rebinding) is not caught; pin the address in an undici dispatcher if
- * that is ever needed.
- */
-export async function publicAddress(url: string, signal?: AbortSignal): Promise<string | undefined> {
-  const bad = badAddress(url);
-  if (bad) return bad;
+/** Resolve once per hop. Only the addresses in this result may be used for the connection. */
+export async function checkedHost(url: string, signal?: AbortSignal, publicOnly = true): Promise<string | string[]> {
+  if (publicOnly) {
+    const bad = badAddress(url);
+    if (bad) return bad;
+  }
   const host = new URL(url).hostname;
+  if (host === "localhost" || host.endsWith(".localhost")) return "is a loopback host (localhost)";
+  const literal = host.replace(/^\[|\]$/g, "");
+  if (isIPv4(literal) || isIPv6(literal)) return privateAddress(literal) ? `is a private address (${host})` : [literal];
   let found: { address: string }[];
   try {
     found = await lookupHost(host, signal);
@@ -213,42 +212,37 @@ export async function publicAddress(url: string, signal?: AbortSignal): Promise<
   }
   if (!found.length) return `has a host that does not resolve (${host})`;
   const inside = found.find((a) => privateAddress(a.address));
-  return inside ? `has a host that resolves to the non-public address ${inside.address} (${host})` : undefined;
+  if (inside)
+    return publicOnly
+      ? `has a host that resolves to the non-public address ${inside.address} (${host})`
+      : `resolves to a private address ${inside.address} (${host})`;
+  return found.map((a) => a.address);
 }
 
-/** A public-only request whose own address is not public: nothing was sent. */
+/** A preflight for browser callers that make their own connections. */
+export async function publicAddress(url: string, signal?: AbortSignal): Promise<string | undefined> {
+  const result = await checkedHost(url, signal);
+  return typeof result === "string" ? result : undefined;
+}
+
 export class AddressRefused extends Error {}
 
-/** Throws `AddressRefused` when `url`, the first address a public-only request of `op` goes to, is not public. */
-export async function refusePrivate(op: Operation, url: string): Promise<void> {
-  const bad = await publicAddress(url);
-  if (bad) throw new AddressRefused(`not sending ${op.name}: ${new URL(url).origin} ${bad}`);
+export async function refusePrivate(op: Operation, url: string): Promise<string[]> {
+  const result = await checkedHost(url);
+  if (typeof result === "string") throw new AddressRefused(`not sending ${op.name}: ${new URL(url).origin} ${result}`);
+  return result;
 }
 
-/** Throws `RedirectRefused` when the next hop of a public-only request is not public. */
-export async function refusePrivateHop(hop: Request, status: number, signal?: AbortSignal): Promise<void> {
-  const bad = await publicAddress(hop.url, signal);
-  if (bad)
-    throw new RedirectRefused(`not following the HTTP ${status} redirect to ${new URL(hop.url).origin}: it ${bad}`);
-}
-
-/** Why a redirect hop goes to a private address, or undefined when it does not. The hop is the
- * server's choice, so this is narrower than `publicAddress`: no https or public-host rule, only
- * "this address is inside the caller's own network", literal or resolved. */
-async function privateHop(url: string, signal: AbortSignal): Promise<string | undefined> {
-  const host = new URL(url).hostname.toLowerCase();
-  if (host === "localhost" || host.endsWith(".localhost")) return "is a loopback host (localhost)";
-  const address = host.replace(/^\[|\]$/g, "");
-  if (isIPv4(address) || isIPv6(address)) return privateAddress(address) ? `is a private address (${host})` : undefined;
-  let found: { address: string }[];
-  try {
-    found = await lookupHost(host, signal);
-  } catch {
-    signal.throwIfAborted();
-    return undefined;
-  }
-  const inside = found.find((a) => privateAddress(a.address));
-  return inside ? `resolves to a private address ${inside.address} (${host})` : undefined;
+export async function refusePrivateHop(
+  hop: Request,
+  status: number,
+  signal?: AbortSignal,
+  publicOnly = true,
+): Promise<string[]> {
+  const result = await checkedHost(hop.url, signal, publicOnly);
+  if (typeof result === "string")
+    throw new RedirectRefused(`not following the HTTP ${status} redirect to ${new URL(hop.url).origin}: it ${result}`);
+  return result;
 }
 
 async function lookupHost(host: string, signal?: AbortSignal): Promise<{ address: string }[]> {
@@ -274,11 +268,9 @@ export async function refusePrivateRedirectHop(
   status: number,
   firstUrl: string,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<string[] | undefined> {
   if (new URL(hop.url).hostname.toLowerCase() === new URL(firstUrl).hostname.toLowerCase()) return;
-  const bad = await privateHop(hop.url, signal);
-  if (bad)
-    throw new RedirectRefused(`not following the HTTP ${status} redirect to ${new URL(hop.url).origin}: it ${bad}`);
+  return refusePrivateHop(hop, status, signal, false);
 }
 
 /** Whether a decimal or exponent literal's exact value is past the largest safe integer (2^53 - 1) in size. */
@@ -671,6 +663,10 @@ export const ownMatch = (op: Operation): Match =>
     ? op.match
     : { method: op.request.method, host: new URL(op.request.url).hostname, path: new URL(op.request.url).pathname };
 
+/** Once a request may carry a caller value, every redirect stays on its original origin. */
+export const hasArguments = (op: Pick<Operation, "slots"> & Partial<Pick<Operation, "params">>) =>
+  !!op.params?.length || op.slots.some((s) => s.param !== undefined || s.from || s.template);
+
 /**
  * The redirect policy of tiers 1 and 2: the request a redirect asks for next, or a refusal.
  * 303 after anything but a GET or HEAD, and 301/302 after a POST, make a bodiless GET. A write is
@@ -692,6 +688,7 @@ export function nextHop(
   location: string,
   taken = 0,
   limit = MAX_REDIRECTS,
+  guarded = false,
 ): Request {
   const next = new URL(location, from.url);
   if (taken >= limit)
@@ -711,6 +708,10 @@ export function nextHop(
       "again",
     );
   const cross = next.origin !== new URL(from.url).origin;
+  // A server can copy or transform an argument into any part of Location, even on a
+  // later hop. Keep the whole parameterized chain on its initial origin, lookups included.
+  if (cross && guarded && hasArguments(op))
+    throw refused("a shared request with arguments cannot redirect to another origin");
   // The slots that hold a cookie:/session: value, by the layer their path starts in ("header:x-csrf", "form[1]:tok").
   const held = op.slots.filter(holdsRef).map((s) => ({
     s,
@@ -816,7 +817,7 @@ export async function send(
   opts: SendOptions,
 ): Promise<Sent> {
   const req = buildRequest(op, args, session, opts.gen, opts.files);
-  if (opts.publicOnly) await refusePrivate(op, req.url);
+  let addresses = opts.publicOnly ? await refusePrivate(op, req.url) : undefined;
   if (await pace(opts.site, opts.minIntervalMs, opts.budget, opts.burst)) opts.afterWait?.();
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const signal = AbortSignal.timeout(timeoutMs);
@@ -834,12 +835,17 @@ export async function send(
     for (let hops = 0; ; hops++) {
       const { url, bodyBytes, ...init } = hop;
       const ask = () =>
-        (opts.fetchImpl ?? siteFetch)(url, {
-          ...init,
-          ...(bodyBytes ? { body: bodyBytes as unknown as BodyInit } : {}),
-          redirect: "manual",
-          signal,
-        });
+        fetchAt(
+          opts.fetchImpl ?? siteFetch,
+          url,
+          {
+            ...init,
+            ...(bodyBytes ? { body: bodyBytes as unknown as BodyInit } : {}),
+            redirect: "manual",
+            signal,
+          },
+          addresses,
+        );
       const res = await ask()
         .catch((e: unknown) => {
           if (askedAgain || !wasReset(e) || !repeatable(op, hop)) throw e;
@@ -864,11 +870,12 @@ export async function send(
       }
       if (REDIRECT.has(res.status) && location) {
         await res.body?.cancel();
-        hop = nextHop(op, session, hop, res.status, location, hops, TIER1_REDIRECTS);
+        hop = nextHop(op, session, hop, res.status, location, hops, TIER1_REDIRECTS, opts.publicOnly);
         // A redirect is the server's choice, not the user's spec: a hop into a private
         // address is refused on every tier-1 call, publicOnly or not.
-        if (opts.publicOnly) await refusePrivateHop(hop, res.status, signal);
-        else await refusePrivateRedirectHop(hop, res.status, req.url, signal);
+        addresses = opts.publicOnly
+          ? await refusePrivateHop(hop, res.status, signal)
+          : await refusePrivateRedirectHop(hop, res.status, req.url, signal);
         // the jar's cookies for the new address, whichever origin it is
         const { cookie: _sent, ...headers } = hop.headers;
         const cookie = cookieHeaderFor(jar, hop.url);

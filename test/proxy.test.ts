@@ -15,6 +15,7 @@ import {
   browserProxy,
   bypassList,
   CleartextRefused,
+  fetchAt,
   proxied,
   proxyConfig,
   redactProxy,
@@ -259,6 +260,18 @@ describe("site traffic through a local proxy", () => {
     // plain http goes to the proxy whole, as Chrome sends it: a stock Squid refuses CONNECT to port 80
     assert.deepEqual(proxy.seen, [{ method: "GET", target: `${site.url}/api/items?q=b`, authorized: true }]);
     assert.equal(site.hits.length, 1);
+  });
+
+  test("a checked connection tunnels to the approved address while keeping the original HTTP authority", async () => {
+    use();
+    const host = `books.invalid:${new URL(site.url).port}`;
+    const url = `http://${host}/pinned`;
+    const r = await fetchAt(siteFetch, url, { redirect: "manual" }, ["127.0.0.1"]);
+    assert.equal(r.status, 200);
+    assert.equal(r.url, url);
+    assert.equal((await r.json()).path, "/pinned");
+    assert.deepEqual(proxy.seen, [{ method: "CONNECT", target: target(), authorized: true }]);
+    assert.equal(site.hits[0]?.headers.host, host);
   });
 
   test("a username with an empty password (an API-key proxy) still authenticates at tier 1", async () => {

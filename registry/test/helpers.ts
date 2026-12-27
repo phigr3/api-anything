@@ -6,15 +6,16 @@ import { createHash, createPrivateKey, generateKeyPairSync, type KeyObject, sign
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { signingText } from "../../src/registry-api.js";
-import type { D1Database, D1Statement } from "../src/store.js";
+import { type D1Database, type D1Statement, issueJob } from "../src/store.js";
 import worker, { type Env } from "../src/worker.js";
 
 const MIGRATIONS = new URL("../migrations/", import.meta.url);
 
 /** The D1 surface the registry uses, over node:sqlite. */
-export function d1(): { db: D1Database; raw: DatabaseSync } {
+export function d1(through = Infinity): { db: D1Database; raw: DatabaseSync } {
   const raw = new DatabaseSync(":memory:");
-  for (const f of readdirSync(MIGRATIONS).sort()) raw.exec(readFileSync(new URL(f, MIGRATIONS), "utf8"));
+  for (const f of readdirSync(MIGRATIONS).sort())
+    if (Number.parseInt(f, 10) <= through) raw.exec(readFileSync(new URL(f, MIGRATIONS), "utf8"));
   const value = (v: unknown): SQLInputValue => {
     // D1 refuses undefined; so does this, to catch a missing value here rather than in production
     if (v === undefined) throw new Error("D1_TYPE_ERROR: undefined is not a bindable value");
@@ -155,3 +156,20 @@ export const report = (env: Env, as: Install, hash: string, outcome: string, ip 
 
 export const seed = (env: Env, body: unknown) =>
   send(env, "POST", "/v1/admin/seed", { body, headers: { authorization: `Bearer ${ADMIN}` } });
+
+/** Fixture for the promotion rules. replay.test.ts exercises the real replay and job endpoints. */
+export async function replayed(env: Env, hash: string) {
+  await env.DB.prepare("UPDATE versions SET replay_outcome='ok' WHERE hash=? AND status='candidate'").bind(hash).run();
+}
+
+export async function verifiedOk(env: Env, as: Install, hash: string, ip: string, asn?: number) {
+  await replayed(env, hash);
+  const nonce = crypto.randomUUID();
+  await issueJob(env.DB, hash, as.key, nonce, new Date(Date.now() + 3600000).toISOString()).run();
+  return send(env, "POST", "/v1/reports", {
+    as,
+    ip,
+    asn,
+    body: { reports: [{ hash, outcome: "ok", tier: 1, observedHash: hash, nonce }] },
+  });
+}

@@ -15,5 +15,9 @@ export const siteOf = (host: string): string => {
 export const siteOfUrl = (url: string): string | undefined =>
   URL.canParse(url) ? siteOf(new URL(url).hostname) : undefined;
 
-/** The name the registry gives a new site: its registrable domain with dots as dashes (crates.io: crates-io). */
-export const slugOf = (host: string): string => siteOf(host).replace(/\./g, "-");
+/** Flatten only domains that can be recovered by splitting at the last dash.
+ * Keep the dots in multi-label suffixes (a.co.uk and a-co.uk must stay distinct). */
+export function slugOf(host: string): string {
+  const domain = siteOf(host);
+  return /^[^.]+\.[^.-]+$/.test(domain) ? domain.replace(".", "-") : domain;
+}

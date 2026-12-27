@@ -1,6 +1,6 @@
 /** The registry Worker: the HTTP surface of src/registry-api.ts, the pages, and the daily archive. */
 import { z } from "zod";
-import { siteOf } from "../../src/domain.js";
+import { siteOf, slugOf } from "../../src/domain.js";
 import { exampleArgs, readCapped } from "../../src/http.js";
 import {
   anonymous,
@@ -46,6 +46,8 @@ import {
   archiveCandidates,
   archiveOldSeeds,
   claimsOf,
+  consumeJob,
+  context,
   count,
   type D1Database,
   type D1Statement,
@@ -59,6 +61,7 @@ import {
   getVersion,
   holders,
   interfacesOf,
+  issueJob,
   type JudgeRow,
   keyTouch,
   pendingUpdates,
@@ -283,8 +286,11 @@ async function judge(
     for (const v of counted) {
       const f = facts.get(v.hash)!;
       writes.push(statsUpdate(db, v.hash, f.stats, now));
-      const status = nextStatus(v.status, f, t);
-      if (status !== v.status) writes.push(statusUpdate(db, v.hash, status, now));
+      const status =
+        v.status === "candidate" && (v.replay_outcome !== "ok" || f.okKeys === 0)
+          ? v.status
+          : nextStatus(v.status, f, t);
+      if (status !== v.status) writes.push(statusUpdate(db, v.hash, status, now, v.status));
       out.set(v.hash, status);
     }
     await db.batch(writes);
@@ -328,7 +334,7 @@ async function searchApi(c: Ctx) {
     const own = (await interfacesOf(c.env.DB, [asked], interfaceKeys(c))).get(asked);
     if (own)
       matches.push({
-        name: asked.replace(/\./g, "-"),
+        name: slugOf(asked),
         domain: asked,
         displayName: asked,
         operations: [],
@@ -436,7 +442,20 @@ async function verifyJobs(c: Ctx) {
       return args ? [{ hash: r.hash, site: r.site, op: r.op_name, args, operation, baseUrl: r.base_url }] : [];
     })
     .slice(0, limit);
-  return json({ jobs });
+  if (jobs.length) {
+    const { prefix } = await networksOf(c.request, salt(c));
+    const hour = Math.floor(c.now / HOUR);
+    if ((await count(c.env.DB, `net:${prefix}`, "verification", hour, jobs.length)) > c.t.reportsPerHour)
+      throw tooMany("too many verification jobs", (hour + 1) * HOUR, c.now);
+    const expires = new Date(c.now + HOUR).toISOString();
+    await c.env.DB.batch(
+      jobs.map((job) => {
+        job.nonce = crypto.randomUUID();
+        return issueJob(c.env.DB, job.hash, key, job.nonce, expires);
+      }),
+    );
+  }
+  return json({ jobs }, 200, { "cache-control": "private, no-store" });
 }
 
 /* ------------------------------------------------------------------ writes */
@@ -485,7 +504,9 @@ async function upload(c: Ctx) {
 
   const held = u.claim ? await getVersion(db, u.hash) : early;
   if (held) {
-    // the same version again: its uploader's confirmation
+    const current = bound ?? (await getSite(db, u.site.name));
+    if (!current || current.domain !== u.site.domain) throw new HttpError(409, "the site's domain binding changed");
+    // A duplicate is a usage report only. It carries no verification job.
     const judged = await judge(db, c.t, c.now, [held], {
       first: [
         putReport(db, { hash: u.hash, key, network, outcome: "ok", at: now }),
@@ -498,18 +519,27 @@ async function upload(c: Ctx) {
     return json({ hash: u.hash, status, duplicate: true, ...(reasons ? { reasons } : {}) } satisfies UploadResult);
   }
 
+  // A concurrent first upload or seed may have won the name. Review the winner's
+  // context and check it again inside the version insert.
+  if (!bound) await addSite(db, { ...u.site, displayName: u.site.domain }, key, prefix, now, c.t);
+  const persisted = bound ?? (await getSite(db, u.site.name));
+  if (!persisted) throw new HttpError(429, "the site allocation limit was reached");
+  if (persisted.domain !== u.site.domain)
+    throw new HttpError(409, "the version is refused", ["the site's domain binding changed"]);
+  const site = context(persisted);
   const [siteNow, heal] = await Promise.all([
-    siteHeld(db, u.site, bound, u.operation.name),
-    isHeal(c, u.evidence.healedFrom, u.site.name, u.operation.name, key),
+    siteHeld(db, site, persisted, u.operation.name),
+    isHeal(c, u.evidence.healedFrom, site.name, u.operation.name, key),
   ]);
   const reasons = reviewReasons(u.site, u.operation, u.evidence, siteNow);
   if (claimed) reasons.push(claimed.reason);
   const status: Status = reasons.length ? "review" : "candidate";
-  // an uploaded title could claim any brand: a site nobody seeded is titled by its domain
-  await addSite(db, { ...u.site, displayName: u.site.domain }, key, now);
-  await addVersion(
+  const added = await addVersion(
     db,
     {
+      domain: site.domain,
+      baseUrl: persisted.base_url,
+      loginCookies: persisted.login_cookies,
       hash: u.hash,
       site: u.site.name,
       operation: u.operation,
@@ -525,6 +555,7 @@ async function upload(c: Ctx) {
     },
     now,
   );
+  if (added.meta.changes !== 1) throw new HttpError(409, "the site or version changed during the upload");
   return json(
     { hash: u.hash, status, duplicate: false, ...(reasons.length ? { reasons } : {}) } satisfies UploadResult,
     201,
@@ -584,6 +615,8 @@ async function claims(c: Ctx) {
 
 const ReportSchema = z.object({
   hash: HASH,
+  nonce: z.uuid().optional(),
+  observedHash: HASH.optional(),
   outcome: z.enum(["ok", "fail", "wrong", "auth", "blocked", "rate", "input", "error"]),
   tier: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
   ms: z.number().int().min(0).max(3_600_000).optional(),
@@ -628,6 +661,7 @@ async function reports(c: Ctx) {
     first: [
       ...known.flatMap((r) => [
         putReport(db, { ...r, key, network, at: now }),
+        ...(r.nonce ? [consumeJob(db, r.hash, key, r.nonce)] : []),
         ...(r.outcome === "ok" ? [touchOk(db, r.hash, key, now)] : []),
       ]),
       ...countCalls(
@@ -785,7 +819,8 @@ async function adminSeed(c: Ctx) {
   ];
   if (refused.length) throw new HttpError(422, "the seed is refused", refused);
   const now = new Date(c.now).toISOString();
-  await seedSite(db, site, now);
+  if ((await seedSite(db, site, now)).meta.changes !== 1)
+    throw new HttpError(409, "the site name already belongs to another domain");
   // a seed's spec is the whole of a seeded site's context: aliases it no longer lists go
   await setAliases(db, site.name, aliases);
   const out: { name: string; hash: string; status: Status }[] = [];
@@ -793,12 +828,15 @@ async function adminSeed(c: Ctx) {
     const hash = await versionHash(site.name, op);
     const held = await getVersion(db, hash);
     if (held) await reseed(db, hash, now);
-    else
-      await addVersion(
+    else {
+      const added = await addVersion(
         db,
         {
           hash,
           site: site.name,
+          domain: site.domain,
+          baseUrl: site.baseUrl,
+          loginCookies: site.loginCookies ? JSON.stringify(site.loginCookies) : null,
           operation: op,
           sig: matchSig(op),
           heal: false,
@@ -809,6 +847,8 @@ async function adminSeed(c: Ctx) {
         },
         now,
       );
+      if (added.meta.changes !== 1) throw new HttpError(409, "the site or version changed during seeding");
+    }
     out.push({ name: op.name, hash, status: held?.status === "blocked" ? "blocked" : "live" });
   }
   await archiveOldSeeds(
@@ -990,8 +1030,8 @@ async function answer(request: Request, env: Env, catalogUsed: CatalogUse): Prom
 }
 
 /**
- * Every minute: recount the versions whose recount a report found held back, then replay a few
- * versions held only for a skipped clean replay (replay.ts). Daily: archive stale
+ * Every minute: recount the versions whose recount a report found held back, then replay eligible
+ * candidates and versions held solely for a skipped clean replay (replay.ts). Daily: archive stale
  * candidates and degraded versions, and degraded versions a newer live one replaced; delete what was
  * archived over 30 days ago, with its reports; recount every version as reports age out.
  */

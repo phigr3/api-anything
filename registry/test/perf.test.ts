@@ -11,7 +11,7 @@ import { forgetCatalog } from "../src/catalog.js";
 import { ABOUT_OP, type Facts, nextStatus, type Thresholds, thresholds } from "../src/rules.js";
 import { claimsOf, type D1Database, type D1Statement, holders, recountAll, wantedClaims } from "../src/store.js";
 import worker from "../src/worker.js";
-import { ADMIN, d1, install, op, registry, seed, send, site, upload } from "./helpers.js";
+import { ADMIN, d1, install, op, registry, seed, send, site, upload, verifiedOk } from "./helpers.js";
 
 const DAY = 86_400_000;
 
@@ -63,8 +63,8 @@ function insertVersion(
   raw
     .prepare(
       `INSERT INTO versions (hash, site, op_name, sig, operation, heal, status, uploader, evidence, created_at, updated_at,
-        live_since, pending, reporters, stats_at, confirmations, oks, bad)
-      VALUES (?, ?, ?, 'sig', '{}', ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        live_since, pending, reporters, stats_at, confirmations, oks, bad,replay_outcome)
+      VALUES (?, ?, ?, 'sig', '{}', ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok')`,
     )
     .run(
       v.hash,
@@ -85,10 +85,18 @@ function insertVersion(
     );
 }
 
-const insertReport = (raw: DatabaseSync, hash: string, key: string, network: string, outcome: string, at: string) =>
+const insertReport = (
+  raw: DatabaseSync,
+  hash: string,
+  key: string,
+  network: string,
+  outcome: string,
+  at: string,
+  verified = 1,
+) =>
   raw
-    .prepare("INSERT INTO reports (hash, key, network, outcome, tier, ms, at) VALUES (?, ?, ?, ?, 1, 10, ?)")
-    .run(hash, key, network, outcome, at);
+    .prepare("INSERT INTO reports (hash, key, network, outcome, tier, ms, at,verified) VALUES (?, ?, ?, ?, 1, 10, ?,?)")
+    .run(hash, key, network, outcome, at, verified);
 
 /**
  * `n` versions on one site, in six patterns that each move (or hold) a status, with noise: old reports,
@@ -150,8 +158,9 @@ function judgeOne(raw: DatabaseSync, t: Thresholds, at: number, v: Record<string
   const now = new Date(at).toISOString();
   const c = raw
     .prepare(
-      `SELECT COALESCE(SUM(outcome = 'ok' AND key <> ?), 0) AS okKeys,
-        COUNT(DISTINCT CASE WHEN outcome = 'ok' AND key <> ? THEN network END) AS okNetworks,
+      `SELECT COALESCE(SUM(outcome = 'ok' AND key <> ?), 0) AS confirmations,
+        COALESCE(SUM(verified=1 AND outcome='ok' AND key <> ?),0) AS okKeys,
+        COUNT(DISTINCT CASE WHEN verified=1 AND outcome = 'ok' AND key <> ? THEN network END) AS okNetworks,
         COUNT(DISTINCT CASE WHEN outcome = 'wrong' THEN network END) AS wrongNetworks,
         COUNT(DISTINCT CASE WHEN outcome = 'ok' AND at >= ? THEN network END) AS weekOkNetworks,
         COALESCE(SUM(outcome = 'ok'), 0) AS oks,
@@ -159,7 +168,10 @@ function judgeOne(raw: DatabaseSync, t: Thresholds, at: number, v: Record<string
         COUNT(*) AS reporters
       FROM reports WHERE hash = ? AND at >= ?`,
     )
-    .get(v.uploader as string, v.uploader as string, weekAgo, v.hash as string, since) as Record<string, number>;
+    .get(v.uploader as string, v.uploader as string, v.uploader as string, weekAgo, v.hash as string, since) as Record<
+    string,
+    number
+  >;
   const latest = raw
     .prepare(
       "SELECT outcome, network FROM reports WHERE hash = ? AND at >= ? AND outcome IN (?, ?, ?) ORDER BY at DESC LIMIT ?",
@@ -177,7 +189,7 @@ function judgeOne(raw: DatabaseSync, t: Thresholds, at: number, v: Record<string
   };
   raw
     .prepare("UPDATE versions SET confirmations = ?, oks = ?, bad = ?, reporters = ?, stats_at = ? WHERE hash = ?")
-    .run(c.okKeys!, c.oks!, c.bad!, c.reporters!, now, v.hash as string);
+    .run(c.confirmations!, c.oks!, c.bad!, c.reporters!, now, v.hash as string);
   const status = nextStatus(v.status as never, f, t);
   if (status !== v.status)
     raw
@@ -255,6 +267,7 @@ describe("batched recount", () => {
         w.network as string,
         w.outcome as string,
         w.at as string,
+        w.verified as number,
       );
     const at = Date.parse(written[0]!.at as string);
     for (const v of rows) judgeOne(before.raw, t, at, v, false);
@@ -534,12 +547,7 @@ describe("the isolate's catalog", () => {
       (await send(env, "GET", "/v1/search?q=fresh-books.com")).body.matches[0]?.operations[0]?.status;
     assert.equal(await status(), "candidate");
     for (const [i, ip] of ["198.51.100.7", "192.0.2.44"].entries()) {
-      const r = await send(env, "POST", "/v1/reports", {
-        as: install(),
-        ip,
-        asn: 64500 + i,
-        body: { reports: [{ hash: up.body.hash, outcome: "ok" }] },
-      });
+      const r = await verifiedOk(env, install(), up.body.hash, ip, 64500 + i);
       assert.equal(r.status, 200);
     }
     assert.equal(await status(), "live");

@@ -6,7 +6,7 @@ import { describe, test } from "node:test";
 import { CSP } from "../src/pages.js";
 import { funnel } from "../src/stats.js";
 import type { D1Database } from "../src/store.js";
-import { d1, evidence, install, op, registry, report, seed, send, site } from "./helpers.js";
+import { d1, evidence, install, op, registry, report, seed, send, site, verifiedOk } from "./helpers.js";
 
 const NET1 = "198.51.100.7";
 const NET2 = "192.0.2.44";
@@ -29,8 +29,8 @@ async function community(env: Env) {
   const uploader = install();
   const up = await send(env, "POST", "/v1/versions", { as: uploader, body: { site: ours, operation, evidence } });
   assert.equal(up.status, 201, up.text);
-  await report(env, install(), up.body.hash, "ok", NET1);
-  await report(env, install(), up.body.hash, "ok", NET2);
+  await verifiedOk(env, install(), up.body.hash, NET1);
+  await verifiedOk(env, install(), up.body.hash, NET2);
   return { hash: up.body.hash as string, uploader };
 }
 

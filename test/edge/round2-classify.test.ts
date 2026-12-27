@@ -11,6 +11,7 @@ import { after, describe, test } from "node:test";
 import { classify } from "../../src/classify.js";
 import { call } from "../../src/execute.js";
 import { capOutput, pick } from "../../src/extract.js";
+import { resolver } from "../../src/http.js";
 import { saveSession } from "../../src/session.js";
 import { type Operation, parseSite } from "../../src/spec.js";
 import { saveSite } from "../../src/store.js";
@@ -279,7 +280,8 @@ describe("call", () => {
     );
   });
 
-  test("a cross-origin 307 is not followed when the body carries a session value", async () => {
+  test("a cross-origin 307 is not followed when the body carries a session value", async (t) => {
+    t.mock.method(resolver, "lookup", async () => [{ address: "93.184.215.14" }]);
     process.env.API_ANYTHING_HOME = home;
     site("redir", {
       readOnly: false,

@@ -350,13 +350,6 @@ export const hasRawZstd = (response: Response): boolean => rawZstd.has(response)
 const pin = Symbol("approved address");
 type PinnedInit = RequestInit & { dispatcher: Dispatcher; [pin]: string };
 
-/** Compare numeric addresses in one spelling, including IPv4 reported as mapped IPv6. */
-function peerKey(address: string, family = isIP(address)): string | undefined {
-  if (!family || address.includes("%")) return;
-  const ip = family === 4 ? `::ffff:${address}` : address;
-  return new URL(`http://[${ip}]/`).hostname;
-}
-
 /** A separate pool for a checked hop: never reuse a socket opened before this DNS check.
  * Node still sees the original hostname for Host, SNI and certificate verification. */
 export async function fetchAt(
@@ -369,18 +362,21 @@ export async function fetchAt(
   if (!addresses.length) throw new Error("no approved address for this request");
   const { Agent, buildConnector } = await loadUndici();
   const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
-  const peers = new Set<string>();
+  const peers = new BlockList();
   const approved = addresses.map((address) => {
     const family = isIP(address);
-    const key = peerKey(address, family);
-    if (!key) throw new Error("invalid approved address");
-    peers.add(key);
+    if (!family) throw new Error("invalid approved address");
+    peers.addAddress(address, family === 6 ? "ipv6" : "ipv4");
     return { address, family };
   });
   const connect = buildConnector({
     lookup: (_name, options, cb) => {
-      if (options.all) cb(null, approved);
-      else cb(null, approved[0]!.address, approved[0]!.family);
+      // Match dns.lookup's async contract. Connecting inline can leave the Windows socket
+      // without a remoteAddress when the connector receives it.
+      process.nextTick(() => {
+        if (options.all) cb(null, approved);
+        else cb(null, approved[0]!.address, approved[0]!.family);
+      });
     },
   });
   const dispatcher = new Agent({
@@ -388,8 +384,8 @@ export async function fetchAt(
       if (options.hostname !== host) return done(new Error("unexpected connection host"), null);
       connect(options, (err, socket) => {
         if (err) return done(err, null);
-        const peer = peerKey(socket.remoteAddress ?? "");
-        if (!peer || !peers.has(peer)) {
+        const peer = socket.remoteAddress;
+        if (!peer || !peers.check(peer, isIP(peer) === 6 ? "ipv6" : "ipv4")) {
           socket.destroy();
           return done(new Error(peer ? "the peer was not in the approved DNS result" : "unknown peer address"), null);
         }

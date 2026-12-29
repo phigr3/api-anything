@@ -1392,7 +1392,7 @@ export interface TriggerOptions {
    * through, or it never reloads). A WebSocket message the page sends is asked as resourceType
    * "websocket", method "SEND". For a hop of a redirect, `via` is the request its chain started from.
    */
-  intercept?: (e: Exchange, acting: boolean, via?: Exchange) => boolean;
+  intercept?: (e: Exchange, acting: boolean, via?: Exchange, acted?: boolean) => boolean;
   /**
    * the op's own request: the run waits for one to answer (up to the budget), then ends after a
    * short settle instead of waiting for the whole page to go quiet
@@ -1609,6 +1609,8 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
 
   const exchanges: Exchange[] = [];
   let acting = false;
+  // Initial data requests can still be loading while a trigger waits for its first control.
+  let acted = false;
   // The guard reads what a page sent, and what it throws on (a body nested too deep to walk) it has
   // not judged: that request does not leave. Unheard, the throw would reject a route's handler, or
   // raise in the DevTools listener, and end the process with the request still paused.
@@ -1616,7 +1618,7 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
     o.intercept &&
     ((e: Exchange, steps: boolean, via?: Exchange) => {
       try {
-        return o.intercept!(e, steps, via);
+        return o.intercept!(e, steps, via, acted);
       } catch {
         return true;
       }
@@ -2132,6 +2134,7 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
       const before = exchanges.length;
       // A link the app rendered goes through its router; otherwise the history API plus popstate,
       // which client routers (React Router, TanStack, Next) listen to. An injected <a> would not be routed.
+      acted = true;
       const routing = page.evaluate((u) => {
         const link = [...document.querySelectorAll<HTMLAnchorElement>("a[href]")].find(
           (a) => a.href === u && (!a.target || a.target === "_self"),
@@ -2182,6 +2185,7 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
       const left = deadline - Date.now();
       if (left > 0) {
         step = i;
+        if (s.action !== "wait") acted = true;
         page.setDefaultTimeout(left);
       }
       // a second more: a step with a timeout of its own (a click whose button is gone) fails with it

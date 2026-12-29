@@ -53,7 +53,7 @@ mock.module(new URL("../../src/browser.ts", import.meta.url).href, {
   },
 });
 const heal = await import("../../src/heal.js");
-const triggerCalls: { op: string; intercept?: boolean }[] = [];
+const triggerCalls: { op: string; intercept?: boolean; shared?: boolean; allowWrites?: boolean }[] = [];
 mock.module(new URL("../../src/heal.ts", import.meta.url).href, {
   namedExports: {
     ...heal,
@@ -61,7 +61,7 @@ mock.module(new URL("../../src/heal.ts", import.meta.url).href, {
       _site: string,
       op: Site["operations"][number],
       _args: Record<string, unknown>,
-      options: { intercept?: boolean } = {},
+      options: { intercept?: boolean; shared?: boolean; allowWrites?: boolean } = {},
     ): Promise<TriggerRun> => {
       triggerCalls.push({ op: op.name, ...options });
       assert.notEqual(options.intercept, true, "callOnly must never recapture a write's auth token");
@@ -202,7 +202,7 @@ test("a tier-3 write runs only its approved trigger and never runs a write witho
   assert.ok(result.ok, JSON.stringify(result));
   assert.equal(result.tier, 3);
   assert.equal(result.write, "accepted");
-  assert.deepEqual(triggerCalls, [{ op: "write" }]);
+  assert.deepEqual(triggerCalls, [{ op: "write", shared: false, allowWrites: true }]);
   assert.equal(sends, 0);
   assert.deepEqual(pageCalls, []);
   assert.equal(cookieReads, 0);
@@ -217,7 +217,7 @@ test("a tier-3 write auth failure may have applied and is never repeated or refr
   assert.equal(result.retry, "no");
   assert.equal(result.nextCall?.action, "check_site");
   assert.match(result.next ?? "", /check the site/);
-  assert.deepEqual(triggerCalls, [{ op: "write" }]);
+  assert.deepEqual(triggerCalls, [{ op: "write", shared: false, allowWrites: true }]);
   assert.equal(sends, 0);
   assert.equal(cookieReads, 0);
 });
@@ -273,7 +273,7 @@ test("a callOnly read can refresh profile cookies and run tier 3 without healing
   assert.equal(result.tier, 3);
   assert.equal(cookieReads, 1);
   assert.equal(sends, 2, "the read may resend with refreshed cookies");
-  assert.deepEqual(triggerCalls, [{ op: "read" }]);
+  assert.deepEqual(triggerCalls, [{ op: "read", shared: false, allowWrites: undefined }]);
   assert.deepEqual(original(), before);
 });
 

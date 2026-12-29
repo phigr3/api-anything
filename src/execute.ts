@@ -39,6 +39,7 @@ import {
   runOpTrigger,
   type TriggerRun,
   templateChanges,
+  triggerPermission,
   triggerRefusal,
 } from "./heal.js";
 import {
@@ -425,6 +426,13 @@ export function callTiers(site: Site, op: Operation, maxTier: Tier = 3, remember
 
 /** The tier a wall can take a call of `op` up to: a trigger run sends a write, and gives no file's bytes. */
 const topTier = (op: Operation): Tier => (op.readOnly && !isFileRead(op) ? 3 : 2);
+
+/** Local authorization says nothing about whether the version works. */
+function refusedTrigger(op: Operation, shared: boolean, allowWrites?: boolean): Result | undefined {
+  const permission = triggerPermission(op, shared, allowWrites);
+  if (!permission) return;
+  return { ok: false, class: "refused", tier: 3, reason: permission.reason, next: permission.hint, retry: "no" };
+}
 
 /** The answer to a call of an `unconfirmed` op that needs tier 3. */
 const needsHuman = (site: Site, notes: string[]): Result => ({
@@ -956,6 +964,8 @@ export const checkingArgs = <T>(op: Pick<Operation, "params">, work: () => T): T
 async function tryTier(ctx: Ctx, op: Operation, tier: Tier, held: { jar?: Session } = {}): Promise<Attempt> {
   try {
     if (tier === 3) {
+      const permission = triggerPermission(op, !!ctx.shared, ctx.opts.allowWrites);
+      if (permission) return permission;
       // An arg that would make the page another address: the caller's to fix, before any pacing, budget or browser.
       const refused = triggerRefusal(op.trigger, ctx.args);
       if (refused) return { tier, class: "input", reason: `not opening ${op.name}'s page: ${refused}`, unsent: true };
@@ -973,7 +983,10 @@ async function tryTier(ctx: Ctx, op: Operation, tier: Tier, held: { jar?: Sessio
       }
       // For a write this is the UI sending it: the one attempt.
       await pace(ctx.site, ctx.opts.minIntervalMs, ctx.budget);
-      const run = await runOpTrigger(ctx.site, op, ctx.args);
+      const run = await runOpTrigger(ctx.site, op, ctx.args, {
+        shared: !!ctx.shared,
+        allowWrites: ctx.opts.allowWrites,
+      });
       // The page's answer can quote what the run captured: kept for redaction whether or not it was saved.
       ctx.seen.push(...run.capture.cookies);
       if (run.values && Object.keys(run.values).length) ctx.seenValues.push(run.values);
@@ -1103,7 +1116,7 @@ async function tryTier(ctx: Ctx, op: Operation, tier: Tier, held: { jar?: Sessio
             : {
                 // tier 1's policy, one hop at a time: a page's own fetch() would follow with everything aboard
                 redirect: async (from, status, location, taken) => {
-                  const next = nextHop(o, session, from, status, location, taken);
+                  const next = nextHop(o, session, from, status, location, taken, undefined, guarded);
                   if (guarded) await refusePrivateHop(next, status);
                   refuseCleartextHop(next.url, carries, status);
                   return next;
@@ -1484,6 +1497,8 @@ async function onDrift(ctx: Ctx, site: Site, op: Operation, a: Attempt): Promise
       fetchImpl: ctx.opts.fetchImpl,
       loginCookies: site.loginCookies,
       // a recapture runs the trigger in the user's profile
+      shared: !!ctx.shared,
+      allowWrites: ctx.opts.allowWrites,
       browser: ctx.maxTier > 1 && !ctx.unconfirmed,
     }),
   );
@@ -2463,6 +2478,17 @@ async function run(
         return failed(fellFrom.a, fellFrom.tier, notes.join("; "));
       }
       if (tier > ctx.maxTier) return done(tierBlocked(site, op, { tier, maxTier: ctx.maxTier }, opts.maxTier, notes));
+      if (tier === 3) {
+        const refused = refusedTrigger(op, !!ctx.shared, opts.allowWrites);
+        if (refused) {
+          if (hinted === tier) {
+            fellFrom = { tier };
+            fallBack("the active trigger requires allowWrites");
+            continue;
+          }
+          return done(refused);
+        }
+      }
       if (tier > 1 && !browserAvailable()) {
         if (hinted === tier) {
           fellFrom = { tier };
@@ -2717,6 +2743,8 @@ export async function heal(
       retry: "no",
     });
   }
+  const refused = refusedTrigger(op, !!site.shared, opts.allowWrites);
+  if (refused) return done(refused);
   const capped = unconfirmed(site, op);
   const ctx: Ctx = {
     site: siteName,
@@ -2736,6 +2764,8 @@ export async function heal(
       validate: (c) => attempt(ctx, c, tier),
       fetchImpl: opts.fetchImpl,
       loginCookies: site.loginCookies,
+      shared: !!ctx.shared,
+      allowWrites: ctx.opts.allowWrites,
       browser: ctx.maxTier > 1 && !capped,
     }),
   );

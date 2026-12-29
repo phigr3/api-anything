@@ -9,7 +9,7 @@ import { proofOf } from "./checks.js";
 import { cleanCall } from "./clean.js";
 import { siteOf } from "./domain.js";
 import type { CallResult } from "./execute.js";
-import { exampleArgs, publicAddress } from "./http.js";
+import { checkedHost, exampleArgs } from "./http.js";
 import { loadSettings, localOnly, localOnlyOff } from "./identity.js";
 import { accountMaybe, hostsOfOp, isPublic, type OpPlan, personal, plan, spelled, uploadName } from "./publish.js";
 import { registryRequest } from "./registry.js";
@@ -82,7 +82,7 @@ async function visitorNames(site: string, ops: string[], fetchImpl?: typeof fetc
   if (!r || !open || session.source || !accountMaybe(r.site, session).length) return [];
   const { guestCookieNames } = await import("./login.js");
   const guarded = !!r.site.shared || mine.some((op) => op.publicOnly);
-  return (await guestCookieNames(r.site.baseUrl, fetchImpl, guarded ? publicAddress : undefined)) ?? [];
+  return (await guestCookieNames(r.site.baseUrl, fetchImpl, guarded ? checkedHost : undefined)) ?? [];
 }
 
 /**

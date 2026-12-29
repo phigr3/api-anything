@@ -17,6 +17,7 @@ import { classify } from "../src/classify.js";
 import { cleanCall } from "../src/clean.js";
 import { type CallResult, call } from "../src/execute.js";
 import { addOperation, challengePage, consentWall } from "../src/heal.js";
+import { resolver } from "../src/http.js";
 import { learnSite } from "../src/learnsite.js";
 import { resolveLoginTarget, visitorChoices } from "../src/login.js";
 import { learnTool } from "../src/mcp-learn.js";
@@ -204,6 +205,13 @@ describe("a consent wall at tier 1, cleared once", () => {
 });
 
 describe("a consent wall on a consent.<site> host", () => {
+  const lookup = resolver.lookup;
+  before(() => {
+    resolver.lookup = async () => [{ address: "93.184.215.14" }];
+  });
+  after(() => {
+    resolver.lookup = lookup;
+  });
   const CONSENT =
     '<!doctype html><html><head><title>Before you continue</title></head><body><h1>Before you continue</h1><form action="https://consent.example.com/save" method="post"><button>Reject all</button><button>Accept all</button></form><a href="https://accounts.example.com/ServiceLogin">Sign in</a></body></html>';
   const sent: { url: string; cookie?: string }[] = [];

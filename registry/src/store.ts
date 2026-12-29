@@ -9,7 +9,7 @@ import {
 } from "../../src/registry-api.js";
 import type { Operation } from "../../src/spec.js";
 import { interfaceAddress } from "../../src/vet.js";
-import { ABOUT_OP, type Archivable, type Facts, SERVED } from "./rules.js";
+import { ABOUT_OP, type Archivable, type Facts, SERVED, type Thresholds } from "./rules.js";
 import type { SiteHeld } from "./upload.js";
 
 export interface D1Statement {
@@ -97,7 +97,13 @@ export const getSite = (db: D1Database, name: string) =>
   db.prepare("SELECT * FROM sites WHERE name = ?").bind(name).first<SiteRow>();
 
 export const allSites = async (db: D1Database) =>
-  (await db.prepare("SELECT * FROM sites ORDER BY name").all<SiteRow>()).results;
+  (
+    await db
+      .prepare(`SELECT * FROM sites WHERE EXISTS
+    (SELECT 1 FROM versions WHERE site = sites.name AND status IN (${marks(SERVED.length)})) ORDER BY name`)
+      .bind(...SERVED)
+      .all<SiteRow>()
+  ).results;
 
 const siteValues = (s: SiteContext, uploader: string, now: string) => [
   s.name,
@@ -113,20 +119,25 @@ const siteValues = (s: SiteContext, uploader: string, now: string) => [
   now,
 ];
 const SITE_COLUMNS =
-  "(name, domain, base_url, display_name, description, login_cookies, pace, notes, first_uploader, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+  "(name, domain, base_url, display_name, description, login_cookies, pace, notes, first_uploader, created_at, updated_at)";
 
-/** The first upload binds the name to its domain and sets the site's context; later ones leave it. */
-export const addSite = (db: D1Database, s: SiteContext, uploader: string, now: string) =>
+/** Atomic admission. Counts fall when the archive releases a site or a maintainer seeds it. */
+export const addSite = (db: D1Database, s: SiteContext, uploader: string, prefix: string, now: string, t: Thresholds) =>
   db
-    .prepare(`INSERT INTO sites ${SITE_COLUMNS} ON CONFLICT (name) DO NOTHING`)
-    .bind(...siteValues(s, uploader, now))
+    .prepare(`INSERT INTO sites (name, domain, base_url, display_name, description, login_cookies, pace, notes, first_uploader, created_at, updated_at, uploader_prefix)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    WHERE (SELECT COUNT(*) FROM sites WHERE first_uploader = ?) < ?
+      AND (SELECT COUNT(*) FROM sites WHERE uploader_prefix = ?) < ?
+      AND (SELECT COUNT(*) FROM sites WHERE first_uploader <> 'seed') < ?
+    ON CONFLICT (name) DO NOTHING`)
+    .bind(...siteValues(s, uploader, now), prefix, uploader, t.sitesPerKey, prefix, t.sitesPerNetwork, t.sitesAll)
     .run();
 
-/** A maintainer's seed replaces the context, the domain included. */
+/** A seed may replace the context only for the same domain. */
 export const seedSite = (db: D1Database, s: SiteContext, now: string) =>
   db
     .prepare(
-      `INSERT INTO sites ${SITE_COLUMNS} ON CONFLICT (name) DO UPDATE SET domain = excluded.domain, base_url = excluded.base_url, display_name = excluded.display_name, description = excluded.description, login_cookies = excluded.login_cookies, pace = excluded.pace, notes = excluded.notes, updated_at = excluded.updated_at`,
+      `INSERT INTO sites ${SITE_COLUMNS} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET first_uploader = 'seed', uploader_prefix=NULL, domain = excluded.domain, base_url = excluded.base_url, display_name = excluded.display_name, description = excluded.description, login_cookies = excluded.login_cookies, pace = excluded.pace, notes = excluded.notes, updated_at = excluded.updated_at WHERE sites.domain = excluded.domain`,
     )
     .bind(...siteValues(s, "seed", now))
     .run();
@@ -171,8 +182,11 @@ export const getVersion = (db: D1Database, hash: string) =>
   db.prepare("SELECT * FROM versions WHERE hash = ?").bind(hash).first<VersionRow>();
 
 /** What judging a version's reports reads of it: never its operation or evidence. */
-export type JudgeRow = Pick<VersionRow, "hash" | "status" | "uploader" | "heal" | "reporters" | "stats_at" | "pending">;
-const JUDGE_COLUMNS = "hash, status, uploader, heal, reporters, stats_at, pending";
+export type JudgeRow = Pick<
+  VersionRow,
+  "hash" | "status" | "uploader" | "heal" | "reporters" | "stats_at" | "pending" | "replay_outcome"
+>;
+const JUDGE_COLUMNS = "hash, status, uploader, heal, reporters, stats_at, pending, replay_outcome";
 
 export const versionsIn = (db: D1Database, hashes: string[]) =>
   allIn<JudgeRow>(db, `SELECT ${JUDGE_COLUMNS} FROM versions WHERE hash IN ($LIST)`, hashes);
@@ -180,6 +194,9 @@ export const versionsIn = (db: D1Database, hashes: string[]) =>
 export interface NewVersion {
   hash: string;
   site: string;
+  domain: string;
+  baseUrl: string;
+  loginCookies: string | null;
   operation: Operation;
   sig: string;
   parent?: string;
@@ -197,11 +214,12 @@ export interface NewVersion {
 export const addVersion = (db: D1Database, v: NewVersion, now: string) =>
   db
     .prepare(
-      "INSERT INTO versions (hash, site, op_name, sig, operation, parent, heal, status, reasons, uploader, evidence, created_at, updated_at, last_ok_at, live_since, uploader_network, claim) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO versions (hash, site, op_name, sig, operation, parent, heal, status, reasons, uploader, evidence, created_at, updated_at, last_ok_at, live_since, uploader_network, claim)
+      SELECT ?, name, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM sites
+      WHERE name = ? AND domain = ? AND base_url = ? AND login_cookies IS ? ON CONFLICT(hash) DO NOTHING`,
     )
     .bind(
       v.hash,
-      v.site,
       v.operation.name,
       v.sig,
       JSON.stringify(v.operation),
@@ -217,16 +235,20 @@ export const addVersion = (db: D1Database, v: NewVersion, now: string) =>
       v.status === "live" ? now : null,
       v.uploaderNetwork ?? null,
       v.claim ?? null,
+      v.site,
+      v.domain,
+      v.baseUrl,
+      v.loginCookies,
     )
     .run();
 
 /** Sets a status; the first time a version goes live is kept, so an incumbent stays one through a dip. */
-export const statusUpdate = (db: D1Database, hash: string, status: Status, now: string) =>
+export const statusUpdate = (db: D1Database, hash: string, status: Status, now: string, expected?: Status) =>
   db
     .prepare(
-      "UPDATE versions SET status = ?, updated_at = ?, live_since = CASE WHEN ? = 'live' THEN COALESCE(live_since, ?) ELSE live_since END WHERE hash = ?",
+      "UPDATE versions SET status = ?, updated_at = ?, live_since = CASE WHEN ? = 'live' THEN COALESCE(live_since, ?) ELSE live_since END WHERE hash = ? AND (? IS NULL OR status = ?)",
     )
-    .bind(status, now, status, now, hash);
+    .bind(status, now, status, now, hash, expected ?? null, expected ?? null);
 
 export const statsUpdate = (db: D1Database, hash: string, s: Stats, at: string) =>
   db
@@ -302,21 +324,57 @@ export interface ReportRow {
   tier?: number;
   ms?: number;
   at: string;
+  nonce?: string;
+  observedHash?: string;
 }
+
+/** One live challenge per install and version. Issuing another invalidates its predecessor. */
+export const issueJob = (db: D1Database, hash: string, key: string, nonce: string, expires: string) =>
+  db
+    .prepare(`INSERT INTO verification_jobs (hash,key,nonce,expires_at)
+    SELECT hash, ?, ?, ? FROM versions WHERE hash=? AND status='candidate' AND replay_outcome='ok' AND uploader<>?
+    ON CONFLICT(hash,key) DO UPDATE SET nonce=excluded.nonce,expires_at=excluded.expires_at`)
+    .bind(key, nonce, expires, hash, key);
+
+/** Consume in the same D1 batch as putReport. */
+export const consumeJob = (db: D1Database, hash: string, key: string, nonce: string) =>
+  db.prepare("DELETE FROM verification_jobs WHERE hash=? AND key=? AND nonce=?").bind(hash, key, nonce);
 
 /** An install counts once per version: its latest report replaces the one before. */
 export const putReport = (db: D1Database, r: ReportRow) =>
   db
     .prepare(
-      "INSERT INTO reports (hash, key, network, outcome, tier, ms, at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (hash, key) DO UPDATE SET network = excluded.network, outcome = excluded.outcome, tier = excluded.tier, ms = excluded.ms, at = excluded.at",
+      `INSERT INTO reports (hash, key, network, outcome, tier, ms, at, verified)
+      VALUES (?, ?, ?, ?, ?, ?, ?, EXISTS (
+        SELECT 1 FROM verification_jobs j JOIN versions v ON v.hash = j.hash
+        WHERE j.hash = ? AND j.key = ? AND j.nonce = ? AND j.expires_at > ?
+          AND v.status = 'candidate' AND v.replay_outcome = 'ok' AND v.uploader <> j.key))
+      ON CONFLICT (hash, key) DO UPDATE SET network = excluded.network, outcome = excluded.outcome,
+        tier = excluded.tier, ms = excluded.ms, at = excluded.at, verified = excluded.verified`,
     )
-    .bind(r.hash, r.key, r.network, r.outcome, r.tier ?? null, r.ms ?? null, r.at);
+    .bind(
+      r.hash,
+      r.key,
+      r.network,
+      r.outcome,
+      r.tier ?? null,
+      r.ms ?? null,
+      r.at,
+      r.hash,
+      r.key,
+      r.outcome === "ok" && r.tier === 1 && r.observedHash === r.hash ? (r.nonce ?? null) : null,
+      r.at,
+    );
 
 /** An ok from someone other than the uploader keeps a version from the archive. */
 export const touchOk = (db: D1Database, hash: string, key: string, at: string) =>
-  db.prepare("UPDATE versions SET last_ok_at = ? WHERE hash = ? AND uploader <> ?").bind(at, hash, key);
+  db
+    .prepare(`UPDATE versions SET last_ok_at = ? WHERE hash = ? AND uploader <> ?
+    AND (status <> 'candidate' OR EXISTS (SELECT 1 FROM reports WHERE hash=versions.hash AND key=? AND verified=1))`)
+    .bind(at, hash, key, key);
 
 interface Counts {
+  confirmations: number;
   okKeys: number;
   okNetworks: number;
   wrongNetworks: number;
@@ -343,8 +401,9 @@ export async function factsOf(
     allIn<Counts & { hash: string }>(
       db,
       `SELECT r.hash,
-        COALESCE(SUM(r.outcome = 'ok' AND r.key <> v.uploader), 0) AS okKeys,
-        COUNT(DISTINCT CASE WHEN r.outcome = 'ok' AND r.key <> v.uploader THEN r.network END) AS okNetworks,
+        COALESCE(SUM(r.outcome = 'ok' AND r.key <> v.uploader), 0) AS confirmations,
+        COALESCE(SUM(r.verified = 1 AND r.outcome = 'ok' AND r.key <> v.uploader), 0) AS okKeys,
+        COUNT(DISTINCT CASE WHEN r.verified = 1 AND r.outcome = 'ok' AND r.key <> v.uploader THEN r.network END) AS okNetworks,
         COUNT(DISTINCT CASE WHEN r.outcome = 'wrong' THEN r.network END) AS wrongNetworks,
         COUNT(DISTINCT CASE WHEN r.outcome = 'ok' AND r.at >= ? THEN r.network END) AS weekOkNetworks,
         COALESCE(SUM(r.outcome = 'ok'), 0) AS oks,
@@ -388,7 +447,7 @@ export async function factsOf(
       latest: recent.map((r) => r.outcome),
       failedNetworks: new Set(failed.map((r) => r.network)).size,
       weekOkNetworks: c?.weekOkNetworks ?? 0,
-      stats: { confirmations: c?.okKeys ?? 0, oks: c?.oks ?? 0, bad: c?.bad ?? 0, reporters: c?.reporters ?? 0 },
+      stats: { confirmations: c?.confirmations ?? 0, oks: c?.oks ?? 0, bad: c?.bad ?? 0, reporters: c?.reporters ?? 0 },
     });
   }
   return out;
@@ -446,11 +505,11 @@ export async function unverified(db: D1Database, key: string, limit: number, wan
       .prepare(
         `SELECT v.hash, v.site, v.op_name, v.operation, s.base_url FROM versions v
         JOIN sites s ON s.name = v.site
-        WHERE v.status = 'candidate' AND v.uploader <> ?
+        WHERE v.status = 'candidate' AND v.replay_outcome = 'ok' AND v.uploader <> ?
           AND COALESCE(json_extract(v.operation, '$.minTier'), 1) = 1
           AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.hash = v.hash AND r.key = ?)
           AND (SELECT COUNT(DISTINCT r.network) FROM reports r WHERE r.hash = v.hash AND r.outcome <> 'ok') < ${UNCONFIRMED_MAX}
-          AND NOT EXISTS (SELECT 1 FROM versions l WHERE l.site = v.site AND l.op_name = v.op_name AND l.status = 'live')
+          AND (v.heal = 1 OR NOT EXISTS (SELECT 1 FROM versions l WHERE l.site = v.site AND l.op_name = v.op_name AND l.status = 'live'))
           AND (EXISTS (SELECT 1 FROM versions l WHERE l.site = v.site AND l.status = 'live')
             OR (NOT EXISTS (SELECT 1 FROM reports r WHERE r.hash = v.hash AND r.outcome = 'wrong')
               AND ((SELECT COUNT(DISTINCT r.network) FROM reports r WHERE r.hash = v.hash AND r.outcome = 'ok'
@@ -631,7 +690,7 @@ export async function archiveCandidates(db: D1Database): Promise<(Archivable & {
     status: r.status,
     createdAt: r.created_at,
     ...(r.last_ok_at ? { lastOkAt: r.last_ok_at } : {}),
-    // a served version whose replay was ok is one the replay promoted (replay.ts), then
+    // Start the verification window when the registry supplied its evidence.
     ...(r.replay_outcome === "ok" && r.replayed_at ? { promotedAt: r.replayed_at } : {}),
   }));
 }
@@ -643,12 +702,24 @@ export async function archiveCandidates(db: D1Database): Promise<(Archivable & {
 export const archive = (db: D1Database, hashes: string[], now: string, hour: number, purgeBefore: string) =>
   db.batch([
     ...hashes.map((h) => statusUpdate(db, h, "archived", now)),
+    db.prepare("DELETE FROM verification_jobs WHERE expires_at <= ?").bind(now),
+    // Keep an undecided upload for a month in review, then a month in the archive.
+    db
+      .prepare(`UPDATE versions SET status='archived',updated_at=? WHERE status='review'
+      AND live_since IS NULL AND uploader <> 'seed' AND updated_at < ?`)
+      .bind(now, purgeBefore),
     db
       .prepare(
         "DELETE FROM reports WHERE hash IN (SELECT hash FROM versions WHERE status = 'archived' AND updated_at < ?)",
       )
       .bind(purgeBefore),
     db.prepare("DELETE FROM versions WHERE status = 'archived' AND updated_at < ?").bind(purgeBefore),
+    // A name in a seed or an alias is a maintainer's binding, even between versions.
+    db
+      .prepare(`DELETE FROM sites WHERE first_uploader <> 'seed' AND updated_at < ?
+      AND NOT EXISTS (SELECT 1 FROM versions WHERE site = sites.name)
+      AND NOT EXISTS (SELECT 1 FROM aliases WHERE site = sites.name)`)
+      .bind(new Date(Date.parse(now) - 86_400_000).toISOString()),
     db.prepare("DELETE FROM rates WHERE hour < ?").bind(hour - 24),
   ]);
 
@@ -845,7 +916,7 @@ export async function interfacesOf(
 export const UNREPLAYABLE = "unreplayable";
 
 /**
- * Review versions held for `reasons` (JSON, as stored) and nothing else, oldest first, with fewer than
+ * Candidates and versions held solely for `reasons`, oldest first within each attempt count, with fewer than
  * `maxAttempts` replays, the last one before `dueBefore`, and none found unreplayable.
  */
 export async function replayQueue(
@@ -858,7 +929,9 @@ export async function replayQueue(
   return (
     await db
       .prepare(
-        `SELECT * FROM versions WHERE status = 'review' AND reasons = ? AND replays < ?
+        `SELECT * FROM versions WHERE ((status = 'review' AND reasons = ?) OR
+          (status='candidate' AND reasons IS NULL AND replay_outcome IS NOT 'ok' AND uploader <> 'seed'))
+          AND replays < ?
           AND (replay_outcome IS NULL OR replay_outcome <> '${UNREPLAYABLE}')
           AND (replayed_at IS NULL OR replayed_at <= ?)
         ORDER BY replays, created_at LIMIT ?`,
@@ -868,21 +941,33 @@ export async function replayQueue(
   ).results;
 }
 
-/** Records the outcome of a replay of a version still in review; the attempt itself is `claimReplay`'s. */
+/** Record a failed replay without overwriting an earlier success. */
 export const markReplay = (db: D1Database, hash: string, outcome: string) =>
-  db.prepare("UPDATE versions SET replay_outcome = ? WHERE hash = ? AND status = 'review'").bind(outcome, hash).run();
+  db
+    .prepare(
+      "UPDATE versions SET replay_outcome = ? WHERE hash = ? AND status IN ('review','candidate') AND replay_outcome IS NOT 'ok'",
+    )
+    .bind(outcome, hash)
+    .run();
 
 /**
  * Claims the next attempt at a version: it counts the attempt and its time, and succeeds only while the
- * version is still in review for `reasons` alone with the attempts and time `was` holds (what the queue
- * read saw). False when another tick or a maintainer got there first: then nothing may be sent.
+ * status, reasons, attempts and time still match the queue snapshot. False when another tick or a maintainer got there first: then nothing may be sent.
  */
 export async function claimReplay(db: D1Database, was: VersionRow, reasons: string, outcome: string, at: string) {
   const r = await db
     .prepare(
-      "UPDATE versions SET replay_outcome = ?, replays = replays + 1, replayed_at = ? WHERE hash = ? AND status = 'review' AND reasons = ? AND replays = ? AND replayed_at IS ?",
+      "UPDATE versions SET replay_outcome = ?, replays = replays + 1, replayed_at = ? WHERE hash = ? AND status = ? AND reasons IS ? AND replays = ? AND replayed_at IS ?",
     )
-    .bind(outcome, at, was.hash, reasons, was.replays ?? 0, was.replayed_at ?? null)
+    .bind(
+      outcome,
+      at,
+      was.hash,
+      was.status,
+      was.status === "review" ? reasons : null,
+      was.replays ?? 0,
+      was.replayed_at ?? null,
+    )
     .run();
   return r.meta.changes === 1;
 }
@@ -894,20 +979,26 @@ export async function claimReplay(db: D1Database, was: VersionRow, reasons: stri
 export const restoreReplay = (db: D1Database, was: VersionRow, at: string) =>
   db
     .prepare(
-      "UPDATE versions SET replays = ?, replayed_at = ?, replay_outcome = ? WHERE hash = ? AND status = 'review' AND replays = ? AND replayed_at = ?",
+      "UPDATE versions SET replays = ?, replayed_at = ?, replay_outcome = ? WHERE hash = ? AND status = ? AND replays = ? AND replayed_at = ?",
     )
-    .bind(was.replays ?? 0, was.replayed_at ?? null, was.replay_outcome ?? null, was.hash, (was.replays ?? 0) + 1, at)
+    .bind(
+      was.replays ?? 0,
+      was.replayed_at ?? null,
+      was.replay_outcome ?? null,
+      was.hash,
+      was.status,
+      (was.replays ?? 0) + 1,
+      at,
+    )
     .run();
 
 /**
- * A replay that answered ok (its attempt is counted already, when it started): the version becomes a
- * candidate with no reason, its evidence says so. Only
- * while it is still in review for `reasons` alone: a maintainer's decision in between stands.
+ * Record successful evidence only for this claimed replay. A concurrent maintainer decision stands.
  */
-export const promoteReplayed = (db: D1Database, hash: string, reasons: string, evidence: Evidence, at: string) =>
+export const promoteReplayed = (db: D1Database, was: VersionRow, reasons: string, evidence: Evidence, at: string) =>
   db
     .prepare(
-      "UPDATE versions SET status = 'candidate', reasons = NULL, evidence = ?, updated_at = ?, replayed_at = ?, replay_outcome = 'ok' WHERE hash = ? AND status = 'review' AND reasons = ?",
+      "UPDATE versions SET status = 'candidate', reasons = NULL, evidence = ?, updated_at = ?, replayed_at = ?, replay_outcome = 'ok' WHERE hash = ? AND status = ? AND reasons IS ? AND replayed_at=? AND replay_outcome='started'",
     )
-    .bind(JSON.stringify(evidence), at, at, hash, reasons)
+    .bind(JSON.stringify(evidence), at, at, was.hash, was.status, was.status === "review" ? reasons : null, at)
     .run();

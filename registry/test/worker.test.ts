@@ -8,7 +8,21 @@ import { IndexSchema } from "../../src/search.js";
 import { OperationSchema, parseSite } from "../../src/spec.js";
 import { SeedSiteSchema } from "../src/upload.js";
 import worker from "../src/worker.js";
-import { ADMIN, evidence, install, op, registry, report, seed, send, signed, site, upload } from "./helpers.js";
+import {
+  ADMIN,
+  evidence,
+  install,
+  op,
+  registry,
+  replayed,
+  report,
+  seed,
+  send,
+  signed,
+  site,
+  upload,
+  verifiedOk,
+} from "./helpers.js";
 
 const NET1 = "198.51.100.7";
 const NET2 = "192.0.2.44";
@@ -314,14 +328,15 @@ describe("uploads", () => {
     );
   });
 
-  test("a clean replay a bot wall answered counts as public: the data is behind the wall, not behind a login", async () => {
+  test("a bot wall leaves the upload in review", async () => {
     const { env } = registry();
     const r = await send(env, "POST", "/v1/versions", {
       as: install(),
       body: upload({ evidence: { ...evidence, cleanReplay: "blocked" } }),
     });
     assert.equal(r.status, 201, r.text);
-    assert.equal(r.body.status, "candidate", r.text);
+    assert.equal(r.body.status, "review", r.text);
+    assert.deepEqual(r.body.reasons, ["its clean replay was blocked, not ok"]);
   });
 
   test("a client's own `version` record does not change the hash", async () => {
@@ -339,14 +354,14 @@ describe("uploads", () => {
 });
 
 describe("verification by the crowd", () => {
-  test("a re-upload counts as its uploader's confirmation", async () => {
+  test("duplicate uploads alone cannot promote a candidate", async () => {
     const { env } = registry();
     const first = await send(env, "POST", "/v1/versions", { as: install(), body: upload() });
     const again = await send(env, "POST", "/v1/versions", { as: install(), ip: NET1, body: upload() });
     assert.equal(again.status, 200);
     assert.deepEqual(again.body, { hash: first.body.hash, status: "candidate", duplicate: true });
     const third = await send(env, "POST", "/v1/versions", { as: install(), ip: NET2, body: upload() });
-    assert.equal(third.body.status, "live");
+    assert.equal(third.body.status, "candidate");
   });
 
   test("promotion takes 2 installs on 2 networks, not counting the uploader", async () => {
@@ -356,11 +371,11 @@ describe("verification by the crowd", () => {
     const status = async () => (await send(env, "GET", "/v1/sites/example-com")).body.operations[0];
 
     await report(env, uploader, hash, "ok", NET2);
-    await report(env, install(), hash, "ok", NET1);
+    await verifiedOk(env, install(), hash, NET1);
     assert.equal((await status()).status, "candidate");
-    await report(env, install(), hash, "ok", NET1);
+    await verifiedOk(env, install(), hash, NET1);
     assert.equal((await status()).status, "candidate", "two installs on one network");
-    const r = await report(env, install(), hash, "ok", NET2);
+    const r = await verifiedOk(env, install(), hash, NET2);
     assert.deepEqual(r.body, { accepted: 1, ignored: 0 });
     const served = await status();
     assert.equal(served.status, "live");
@@ -410,8 +425,8 @@ describe("verification by the crowd", () => {
     // the takeover: a claim on a live version that never failed for this key is no heal
     const claim = (await healOf(install(), 2)).body.hash;
     assert.equal(row(claim).heal, 0);
-    await report(env, install(), claim, "ok", NET1);
-    await report(env, install(), claim, "ok", NET2);
+    await verifiedOk(env, install(), claim, NET1);
+    await verifiedOk(env, install(), claim, NET2);
     assert.equal(row(claim).status, "candidate", "two installs do not promote a new version here");
 
     // a real heal: its uploader's own calls of the live version failed this week
@@ -419,10 +434,10 @@ describe("verification by the crowd", () => {
     await report(env, fixer, live.hash, "fail", NET1);
     const fix = (await healOf(fixer, 3)).body.hash;
     assert.equal(row(fix).heal, 1);
-    await report(env, install(), fix, "ok", NET1);
-    await report(env, install(), fix, "ok", NET1);
+    await verifiedOk(env, install(), fix, NET1);
+    await verifiedOk(env, install(), fix, NET1);
     assert.equal(row(fix).status, "candidate", "one network is never enough, heal or not");
-    await report(env, install(), fix, "ok", NET2);
+    await verifiedOk(env, install(), fix, NET2);
     assert.equal(row(fix).status, "live");
 
     // a failure older than a week does not count
@@ -450,13 +465,13 @@ describe("verification by the crowd", () => {
     const { env } = registry();
     const { hash } = (await send(env, "POST", "/v1/versions", { as: install(), body: upload() })).body;
     await report(env, install(), hash, "wrong", NET1);
-    await report(env, install(), hash, "ok", NET1);
-    await report(env, install(), hash, "ok", NET2);
+    await verifiedOk(env, install(), hash, NET1);
+    await verifiedOk(env, install(), hash, NET2);
     const status = async () => (await send(env, "GET", "/v1/sites/example-com")).body.operations[0];
     assert.equal((await status()).status, "candidate");
-    await report(env, install(), hash, "ok", "203.0.113.200");
+    await verifiedOk(env, install(), hash, "203.0.113.200");
     assert.equal((await status()).status, "candidate");
-    await report(env, install(), hash, "ok", "100.64.1.1");
+    await verifiedOk(env, install(), hash, "100.64.1.1");
     assert.equal((await status()).status, "live");
     assert.equal((await status()).successRate, 0.8);
   });
@@ -466,9 +481,9 @@ describe("verification by the crowd", () => {
     const { hash } = (await send(env, "POST", "/v1/versions", { as: install(), body: upload() })).body;
     for (let i = 0; i < 3; i++) await report(env, install(), hash, "wrong", NET1);
     const status = async () => (await send(env, "GET", "/v1/sites/example-com")).body.operations[0].status;
-    for (const ip of [NET2, "203.0.113.200", "100.64.1.1"]) await report(env, install(), hash, "ok", ip);
+    for (const ip of [NET2, "203.0.113.200", "100.64.1.1"]) await verifiedOk(env, install(), hash, ip);
     assert.equal(await status(), "candidate", "one network's wrong still outweighs two oks");
-    await report(env, install(), hash, "ok", "100.64.2.1");
+    await verifiedOk(env, install(), hash, "100.64.2.1");
     assert.equal(await status(), "live", "three keys on one network are one voice against it");
   });
 
@@ -616,12 +631,15 @@ describe("maintenance by the crowd", () => {
     });
     assert.equal(fresh.body.status, "candidate", fresh.text);
 
+    await replayed(env, wanted);
+    await replayed(env, fresh.body.hash);
     const sent = async () => (await send(env, "GET", "/v1/verify-jobs?limit=20", { as: me })).body.jobs;
     // each job carries its version and the site's baseUrl: /v1/sites serves only each op's best
     const [job] = await sent();
     assert.equal(job.baseUrl, "https://www.example.com");
     assert.equal(createHash("sha256").update(versionHashText("example-com", job.operation)).digest("hex"), wanted);
-    const jobs = async () => (await sent()).map(({ operation: _o, baseUrl: _b, ...j }: Record<string, unknown>) => j);
+    const jobs = async () =>
+      (await sent()).map(({ operation: _o, baseUrl: _b, nonce: _nonce, ...j }: Record<string, unknown>) => j);
     const want = { hash: wanted, site: "example-com", op: "wanted", args: { q: "dune", page: 1 } };
     assert.deepEqual(await jobs(), [want]);
     // the uploader's own friends on its network found nothing
@@ -657,6 +675,7 @@ describe("maintenance by the crowd", () => {
     // the uploader's own wrong holds its version at candidate while its two other keys keep the gate's count met
     const watcher = install();
     const held = (await fresh("example-net", "example.net", on("example.net", "probe"), watcher)).body.hash;
+    await replayed(env, held);
     await report(env, watcher, held, "wrong", NET1);
     await report(env, install(), held, "ok", NET2);
     await report(env, install(), held, "ok", "100.64.7.1");
@@ -668,8 +687,9 @@ describe("maintenance by the crowd", () => {
     const a = (await fresh("example-org", "example.org", on("example.org", "opA"), owner)).body.hash;
     const b = (await fresh("example-org", "example.org", on("example.org", "opB"), owner)).body;
     assert.equal(b.status, "candidate", JSON.stringify(b));
-    await report(env, install(), a, "ok", NET2);
-    await report(env, install(), a, "ok", "100.64.7.1");
+    await verifiedOk(env, install(), a, NET2);
+    await verifiedOk(env, install(), a, "100.64.7.1");
+    await replayed(env, b.hash);
     const verifiers = ["203.0.113.200", "203.0.114.200", "203.0.115.200"];
     for (const [i, outcome] of ["rate", "blocked", "error"].entries()) {
       const verifier = install();
@@ -692,8 +712,10 @@ describe("maintenance by the crowd", () => {
         .hash as string;
     const [live, disputed, failing] = [await post("opA"), await post("opB"), await post("opC")];
     // the site has a live op, so no count of oks is what admits its other candidates
-    await report(env, install(), live, "ok", NET2);
-    await report(env, install(), live, "ok", "100.64.7.1");
+    await verifiedOk(env, install(), live, NET2);
+    await verifiedOk(env, install(), live, "100.64.7.1");
+    await replayed(env, disputed);
+    await replayed(env, failing);
     const both = [disputed, failing].sort();
     assert.deepEqual(await jobs(), both);
 
@@ -719,6 +741,7 @@ describe("maintenance by the crowd", () => {
       for (const ip of ips) await send(env, "GET", "/v1/search?q=example.com", { ip });
       const up = await send(env, "POST", "/v1/versions", { as: install(), ip: NET1, body: upload() });
       assert.equal(up.body.status, "candidate", up.text);
+      await replayed(env, up.body.hash);
       return { env, hash: up.body.hash as string };
     };
     // the uploader's own network vouches for nothing, and one other is one VPS away

@@ -10,7 +10,7 @@ import { after, before, beforeEach, describe, test } from "node:test";
 import { parseSite } from "../../src/spec.js";
 import { CSP } from "../src/pages.js";
 import { TRY_OPS, tryOps, tryRefusal } from "../src/try.js";
-import { install, op, registry, report, seed, send, site, upload } from "./helpers.js";
+import { install, op, registry, report, seed, send, site, upload, verifiedOk } from "./helpers.js";
 
 const wikipedia = parseSite(JSON.parse(readFileSync(new URL("../../sites/wikipedia.json", import.meta.url), "utf8")));
 const WIKI = { name: "wikipedia", domain: "wikipedia.org", baseUrl: wikipedia.baseUrl };
@@ -231,7 +231,7 @@ describe("try: what may run", () => {
       );
     const incumbent = (await getSummary()).hash;
     for (const ip of ["198.51.100.7", "192.0.2.1", "203.0.113.5"]) {
-      await report(env, install(), up.body.hash, "ok", ip);
+      await verifiedOk(env, install(), up.body.hash, ip);
       await report(env, install(), incumbent, "fail", ip);
     }
     const replaced = await getSummary();

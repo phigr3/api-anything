@@ -22,7 +22,7 @@ import {
   stoppedIn,
 } from "../src/heal.js";
 import { buildRequest } from "../src/http.js";
-import { type Match, type Operation, parseSite, type Site } from "../src/spec.js";
+import { type Match, type Operation, OperationSchema, parseSite, type Site } from "../src/spec.js";
 import { saveSite, staleMark, updateSite } from "../src/store.js";
 import type { CaptureResult } from "../src/types.js";
 import { vetShared } from "../src/vet.js";
@@ -184,6 +184,47 @@ describe("a read's tier-3 guard", () => {
     id: 0,
     resourceType: "xhr",
     request: { method, url, headers, ...(body ? { body } : {}) },
+  });
+
+  test("after a step, a shared read only lets its own GET through and stops socket sends", () => {
+    const guard = readGuard(read({ host: "www.example.com" }), true);
+    assert.equal(guard(sent("GET", "https://www.example.com/api/account"), true), false);
+    assert.equal(guard(sent("GET", "https://www.example.com/other"), true), true);
+    assert.equal(guard(sent("GET", "https://www.example.com/api/account?action=follow"), true), true);
+    assert.equal(guard({ ...sent("GET", "https://www.example.com/other"), resourceType: "image" }, true), true);
+    assert.equal(guard({ ...sent("SEND", "wss://www.example.com/events"), resourceType: "websocket" }, true), true);
+    assert.equal(guard(sent("GET", "https://www.example.com/script.js"), false), false);
+  });
+
+  test("after a step the allowed GET carries the requested argument in its declared slot", () => {
+    for (const [at, path] of [
+      ["query:name", "/api/user?name="],
+      ["path:2", "/api/user/"],
+    ] as const) {
+      const base = `https://www.example.com${path}`;
+      const op = OperationSchema.parse({
+        ...read({ host: "www.example.com" }, "GET", `${base}alice`),
+        name: "profile",
+        trigger: { url: "https://www.example.com/u/{name}" },
+        readOnly: true,
+        slots: [{ param: "name", at: [at] }],
+        params: [{ name: "name", required: true }],
+        response: { format: "json" },
+      });
+      const guard = readGuard(op, true, { name: "bob" });
+      assert.equal(guard(sent("GET", `${base}bob`), true), false, at);
+      assert.equal(guard(sent("GET", `${base}alice`), true), true, at);
+    }
+  });
+
+  test("a shared browser read keeps parameters on their origin even during the first page load", () => {
+    const guard = readGuard({ ...read({ host: "www.example.com" }), slots: [{ param: "q", at: ["query:q"] }] }, true);
+    for (const start of ["https://www.example.com/search?q=term", "https://www.example.com/api/account?q=term"]) {
+      const first = sent("GET", start);
+      assert.equal(guard(sent("GET", "https://www.example.com/results"), false, first), false);
+      assert.equal(guard(sent("GET", "https://static.example.com/results"), false, first), true);
+      assert.equal(guard(sent("GET", "https://other.example.net/results"), false, first), true);
+    }
   });
 
   test("a GET read exempts no unsafe request, whatever its match covers", () => {

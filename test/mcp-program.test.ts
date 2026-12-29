@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { after, beforeEach, describe, test } from "node:test";
 import type { CallOptions, CallResult } from "../src/execute.js";
+import { Permits } from "../src/jobs.js";
 import { createToolset } from "../src/mcp.js";
 import { projectFolder } from "../src/mcp-program.js";
 import { versionHashText } from "../src/registry-api.js";
@@ -78,6 +79,21 @@ function shop(answer: (op: string, args: Record<string, unknown>) => Partial<Cal
 }
 
 describe("run_program", () => {
+  test("a program spends its one server permit across sites, including reads it did not await", async () => {
+    saveSite({ ...SHOP, name: "books" });
+    saveSite({ ...SHOP, name: "music" });
+    const permits = new Permits(1);
+    const { run, seen, asked } = shop(undefined, { permits });
+    const r = await run('return each(["shop", "books", "music"], s => api[s].item({id: 1}))');
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(asked.length, 3);
+    assert.equal(seen.peak, 1);
+    const done = await run("api.shop.item({id: 2}); api.books.item({id: 2}); return true");
+    assert.equal(done.ok, true);
+    assert.equal(asked.length, 4, "queued work did not start after the program ended");
+    assert.ok(permits.take(), "the job settled and released its permit");
+  });
+
   test("a job in one call: whole answers in, only what is returned out", async () => {
     const { run, seen } = shop((_op, args) => ({ data: { id: args.id, price: Number(args.id) * 10 } }));
     seen.wait = 3;

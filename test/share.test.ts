@@ -1219,7 +1219,7 @@ test("background verification checks the version a job names, even one its site 
   const other = site({ request: { method: "GET", url: "https://www.example.com/api/v2/search?q=x", headers: {} } });
   const op = other.operations[0]!;
   const hash = hashOf("demo", op);
-  const job = { hash, site: "demo", op: "search", args: { q: "kept" } };
+  const job = { hash, site: "demo", op: "search", args: { q: "kept" }, nonce: crypto.randomUUID() };
   const sent: string[] = [];
   const fetchImpl = (async (input: string | URL | Request) => {
     sent.push(String(input));
@@ -1230,7 +1230,14 @@ test("background verification checks the version a job names, even one its site 
   fake.jobs = [{ ...job, operation: op, baseUrl: other.baseUrl }];
   assert.equal(await verifyCandidates({ fetchImpl, minIntervalMs: 0, now }), 1);
   assert.deepEqual(sent, ["https://www.example.com/api/v2/search?q=kept"]);
-  assert.deepEqual(fake.reports().at(-1), { hash, outcome: "ok", tier: 1, ms: fake.reports().at(-1)!.ms });
+  assert.deepEqual(fake.reports().at(-1), {
+    hash,
+    outcome: "ok",
+    tier: 1,
+    ms: fake.reports().at(-1)!.ms,
+    nonce: job.nonce,
+    observedHash: hash,
+  });
 
   // a copy that does not hash to the job's hash is not used: the served site has no such version
   sent.length = 0;
@@ -1250,11 +1257,11 @@ test("background verification reports nothing for a candidate its consent wall a
     '<!doctype html><html><head><title>Before you continue</title></head><body><h1>Before you continue</h1><form action="https://consent.example.com/save" method="post"><button>Reject all</button><button>Accept all</button></form></body></html>';
   const fetchImpl = (async (input: string | URL | Request) => {
     const url = new URL(String(input));
-    if (url.hostname === "consent.example.com")
+    if (url.pathname === "/consent")
       return new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } });
     return new Response("", {
       status: 302,
-      headers: { location: `https://consent.example.com/m?continue=${encodeURIComponent(url.href)}` },
+      headers: { location: `https://www.example.com/consent?continue=${encodeURIComponent(url.href)}` },
     });
   }) as typeof fetch;
   const before = fake.reports().length;

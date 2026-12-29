@@ -9,7 +9,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { AttachError, attachEndpoint, attached, userSessions } from "./attach.js";
 import { addCookiesToProfile, browserAvailable, clearProfileSite, forgetAttachedSite, login } from "./browser.js";
 import { dropCaptures, profileDir } from "./heal.js";
-import { publicAddress } from "./http.js";
+import { checkedHost } from "./http.js";
 import {
   belongs,
   chooseProfile,
@@ -20,7 +20,7 @@ import {
   profileLabel,
 } from "./import.js";
 import { profileSignedIn } from "./profile-state.js";
-import { siteFetch } from "./proxy.js";
+import { fetchAt, siteFetch } from "./proxy.js";
 import {
   type ImportApproval,
   loadSession,
@@ -219,12 +219,12 @@ const PROBE_UA =
  * seen, but the session cookie a framework gives every visitor (laravel_session, a Rails
  * _app_session, ci_session) is the server's, and a browser would cost a launch and a profile of its
  * own. Undefined when the site did not answer. `refuse`: why an address may not be asked (MCP's
- * login passes `publicAddress`); the probe stops at the first one it refuses, a redirect's included.
+ * login passes `checkedHost`); the probe stops at the first one it refuses, a redirect's included.
  */
 export async function guestCookieNames(
   url: string,
   fetchImpl: typeof fetch = siteFetch,
-  refuse?: (url: string) => Promise<string | undefined>,
+  refuse?: (url: string) => Promise<string | string[] | undefined>,
 ): Promise<string[] | undefined> {
   const given = await guestCookieValues(url, fetchImpl, refuse);
   return given && [...given.keys()].sort();
@@ -234,19 +234,25 @@ export async function guestCookieNames(
 export async function guestCookieValues(
   url: string,
   fetchImpl: typeof fetch = siteFetch,
-  refuse?: (url: string) => Promise<string | undefined>,
+  refuse?: (url: string) => Promise<string | string[] | undefined>,
 ): Promise<Map<string, string> | undefined> {
   const site = hostOf(url);
   const names = new Map<string, string>();
   let at = url;
   try {
     for (let hop = 0; hop <= 5; hop++) {
-      if (refuse && (await refuse(at))) break;
-      const res = await fetchImpl(at, {
-        redirect: "manual",
-        headers: { "user-agent": PROBE_UA, accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
-        signal: AbortSignal.timeout(5000),
-      });
+      const addresses = await refuse?.(at);
+      if (typeof addresses === "string") break;
+      const res = await fetchAt(
+        fetchImpl,
+        at,
+        {
+          redirect: "manual",
+          headers: { "user-agent": PROBE_UA, accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
+          signal: AbortSignal.timeout(5000),
+        },
+        addresses,
+      );
       for (const line of res.headers.getSetCookie()) {
         const c = parseSetCookie(line, at);
         if (c && (c.expires < 0 || c.expires * 1000 > Date.now())) names.set(c.name, c.value); // not a deletion
@@ -277,7 +283,7 @@ export async function knownGuests(
   url: string,
   loginCookies?: string[],
   fetchImpl?: typeof fetch,
-  refuse?: (url: string) => Promise<string | undefined>,
+  refuse?: (url: string) => Promise<string | string[] | undefined>,
   /** filled with what the signed-out visit was given, name to value */
   given?: Map<string, string>,
 ): Promise<string[]> {
@@ -635,14 +641,7 @@ export async function windowLogin(
   // an attached window that would be refused (nothing at the endpoint) sends nothing to the site
   if (attached()) await attachEndpoint();
   const given = new Map<string, string>();
-  const guest = await knownGuests(
-    site,
-    url,
-    o.loginCookies,
-    undefined,
-    o.publicOnly ? publicAddress : undefined,
-    given,
-  );
+  const guest = await knownGuests(site, url, o.loginCookies, undefined, o.publicOnly ? checkedHost : undefined, given);
   const { opened, loaded, closed } = await login({
     url,
     profileDir: profileDir(),

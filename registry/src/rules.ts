@@ -20,6 +20,9 @@ export interface Thresholds {
   /** reports older than this count for nothing; a version with no ok in it is archived */
   recentDays: number;
   uploadsPerHour: number;
+  sitesPerKey: number;
+  sitesPerNetwork: number;
+  sitesAll: number;
   reportsPerHour: number;
   /** domains one network's unsigned searches may add to demand in an hour */
   demandPerHour: number;
@@ -52,6 +55,9 @@ export function thresholds(env: object): Thresholds {
     degradeMinNetworks: n("DEGRADE_MIN_NETWORKS", 3),
     recentDays: n("RECENT_DAYS", 30),
     uploadsPerHour: n("UPLOADS_PER_HOUR", 30),
+    sitesPerKey: n("SITES_PER_KEY", 100),
+    sitesPerNetwork: n("SITES_PER_NETWORK", 500),
+    sitesAll: n("SITES_ALL", 10000),
     reportsPerHour: n("REPORTS_PER_HOUR", 2000),
     demandPerHour: n("DEMAND_PER_HOUR", 20),
     demandPerHourAll: n("DEMAND_PER_HOUR_ALL", 1000),
@@ -65,7 +71,7 @@ export function thresholds(env: object): Thresholds {
 
 /** What the recent reports on one version say; each install counts once, by its latest outcome. */
 export interface Facts {
-  /** installs other than the uploader whose latest outcome is ok */
+  /** installs other than the uploader whose latest outcome is a verified ok */
   okKeys: number;
   /** distinct networks among those */
   okNetworks: number;

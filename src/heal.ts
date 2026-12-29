@@ -46,10 +46,11 @@ import { bytesOf, isFileBody, isFileRead, mayBeFile } from "./files.js";
 import {
   BodyTooLarge,
   buildRequest,
+  checkedHost,
+  hasArguments,
   MAX_BODY_BYTES,
   MAX_REDIRECTS,
   ownMatch,
-  publicAddress,
   REDIRECT,
   refusal,
   unzstd,
@@ -81,7 +82,7 @@ export { unplaced };
 
 import type { NextAction } from "./execute.js";
 import { standIn } from "./paging.js";
-import { hasRawZstd, siteFetch } from "./proxy.js";
+import { fetchAt, hasRawZstd, siteFetch } from "./proxy.js";
 import { readSealed, SealError, writeSealed } from "./seal.js";
 import { besideOrigins, credentialsOf, leafName, opPages, opUrls, scanSecrets, signInFills } from "./secrets.js";
 import {
@@ -99,6 +100,7 @@ import {
   sessionOrNone,
 } from "./session.js";
 import {
+  activeTrigger,
   type Match,
   mayOmit,
   type Operation,
@@ -342,6 +344,13 @@ function sharedOwn(
         .map((l) => [l.at.join(" > "), l.value])
         .sort(),
     );
+  const query = (req: Request) =>
+    JSON.stringify(
+      walk(req)
+        .filter((l) => /^query(?:\[\d+\])?:/.test(l.at[0]!) && !l.container && !wild.some((at) => below(l.at, at)))
+        .map((l) => [l.at.join(" > "), l.value])
+        .sort(),
+    );
   const documents = (req: Request) => JSON.stringify(graphqlDocuments(req).map((d) => d.trim()));
   const mediaType = (req: Request) => {
     const type = Object.entries(req.headers).find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
@@ -356,6 +365,7 @@ function sharedOwn(
     const notes: WalkNotes = {};
     const leaves = walk(req, notes);
     if (notes.stopped) return redirectSource;
+    if (SAFE_METHODS.has(req.method.toUpperCase()) && query(req) !== query(op.request)) return false;
     if (graphqlDocuments(req).some(writesGraphql)) return false;
     if (leaves.some((l) => METHOD_OVERRIDE.test(leafName(l.at)) && !/^(get|head|)$/i.test(l.value.trim())))
       return false;
@@ -371,35 +381,42 @@ function sharedOwn(
 }
 
 /**
- * A read's trigger must not write either: a shared spec that says "read" but clicks a button that
- * POSTs. Once the steps run, unsafe requests other than the op's own are aborted. The op's own is
- * one with the method of the op's request that its match covers: a GET or HEAD read has none,
- * whatever its match names. Every hop of a redirect chain that started with the op's own unsafe
- * request (`via`) is the op's own too, on any origin, as Chrome itself would follow it (a signed
- * read the server checks elsewhere with a 307). The hops of any other chain are judged by their own
- * address: an asset sent on to a write stops.
- * ponytail: that includes a 307 of the op's own read to a write on its own site; the server chose
- * it, and nothing in the spec tells it from a check. `shared`: the spec is someone else's, and so
- * is its match. Its own request must also be the op's request (`sharedOwn`), and an unsafe hop of
- * that chain to another site is aborted, before the steps run too.
+ * A click can write by GET or by sending a socket frame. For a shared or active trigger,
+ * even a safe method has to be the read itself. A redirect is a new request here: never
+ * extend that exception to a different GET. Keep the existing POST read checks.
  */
-export const readGuard = (op: Pick<Operation, "match" | "request" | "slots" | "volatile">, shared = false) => {
+export const readGuard = (
+  op:
+    | Operation
+    | (Pick<Operation, "match" | "request" | "slots" | "volatile"> & Partial<Pick<Operation, "trigger" | "params">>),
+  shared = false,
+  args?: Args,
+) => {
   const m = op.match;
   const method = op.request.method.toUpperCase();
-  const theirs = shared ? sharedOwn(op) : () => true;
+  // A local goto or in-app navigation may load another user-selected document and its resources.
+  // Shared navigations need permission before they reach the browser.
+  const strict = shared || !!op.trigger?.steps?.some((s) => s.action !== "goto" && s.action !== "wait");
+  const keepOrigin = shared && hasArguments(op);
+  const theirs = strict ? sharedOwn(op) : () => true;
   const own = (e: Exchange, redirectSource = false) =>
-    !SAFE_METHODS.has(method) &&
     e.request.method.toUpperCase() === method &&
     Object.keys(m).length > 0 &&
     matches(m, e.request) &&
     theirs(e.request, redirectSource);
   const site = (e: Exchange) => siteOf(new URL(e.request.url).hostname);
-  return (e: Exchange, acting: boolean, via?: Exchange): boolean =>
-    e.resourceType !== "websocket" &&
-    !SAFE_METHODS.has(e.request.method.toUpperCase()) &&
-    // Someone else's spec does not get the 307 exemption off its site, from the first request on: Chrome
-    // would send the op's body and headers, a session's values among them, wherever the server pointed.
-    ((shared && !!via && site(e) !== site(via) && own(via, true)) || (acting && !own(e) && !(via && own(via))));
+  return (e: Exchange, acting: boolean, via?: Exchange, acted = acting): boolean => {
+    // Chrome follows redirects even during the first document load, before any steps.
+    if (keepOrigin && via && new URL(e.request.url).origin !== new URL(via.request.url).origin) return true;
+    if (e.resourceType === "websocket") return acted || shared;
+    if (SAFE_METHODS.has(e.request.method.toUpperCase())) {
+      if (!acted || !strict) return false;
+      if (!own(e)) return true;
+      return args !== undefined && "response" in op && !carriesArgs(op, e, args);
+    }
+    if (shared && via && site(e) !== site(via) && own(via, true)) return true;
+    return (acting || acted) && !own(e) && !(via && !SAFE_METHODS.has(method) && own(via));
+  };
 };
 
 const unsafe = (e: Exchange) => e.resourceType !== "websocket" && !SAFE_METHODS.has(e.request.method.toUpperCase());
@@ -679,13 +696,29 @@ export const consentAttempt = (tier: Attempt["tier"], url: string): Attempt => (
   wall: "consent",
 });
 
+/** Check before opening a page. An untrusted trigger can act without any interceptable POST. */
+export function triggerPermission(op: Operation, shared: boolean, allowWrites?: boolean): Attempt | undefined {
+  if (!op.readOnly || allowWrites || !(shared || op.publicOnly) || !activeTrigger(op.trigger)) return;
+  return {
+    tier: 3,
+    class: "error",
+    unsent: true,
+    reason: "active browser steps in this read can change your account and require allowWrites",
+    hint: "review the trigger with the user before allowing writes",
+    step: "report",
+  };
+}
+
 /** Run an op's trigger with args in the shared profile and refresh the session from it. */
 export async function runOpTrigger(
   site: string,
   op: Operation,
   args: Args,
-  o: { intercept?: boolean } = {},
+  o: { intercept?: boolean; shared?: boolean; allowWrites?: boolean } = {},
 ): Promise<TriggerRun> {
+  const shared = !!o.shared || !!loadSite(site)?.site.shared;
+  const permission = triggerPermission(op, shared, o.allowWrites);
+  if (permission) throw new Error(permission.reason);
   const refused = triggerRefusal(op.trigger, args);
   if (refused) throw new Error(`not opening ${op.name}'s page: ${refused}`);
   // a logout while the run is out wins over what the run brings back (mergeCapture's `since`)
@@ -696,8 +729,8 @@ export async function runOpTrigger(
   const isHit = (e: Exchange) => matches(op.match, e.request) && !(op.readOnly && e.aborted);
   // A write's tier-3 run is the UI sending it for real, once; learning or healing one intercepts it.
   const once = !o.intercept && !op.readOnly ? sendOnce(op) : undefined;
-  const shared = !!loadSite(site)?.site.shared;
-  const intercept = once ?? (o.intercept ? writeGuard(op.match, { url: t.url, args }) : readGuard(op, shared));
+  const intercept =
+    once ?? (o.intercept ? writeGuard(op.match, { url: t.url, args }) : readGuard(op, shared || op.publicOnly, args));
   // Intercepted, a write's confirm sends nothing, so learning accepts it. For real, only what its
   // learning recorded is accepted, the question asked with this call's values; a read accepts none.
   const confirm = o.intercept ? () => true : once ? recordedConfirms(op.trigger.confirms ?? [], args) : undefined;
@@ -1938,24 +1971,6 @@ function nearestToken(texts: string[], v: Volatile, strict = false): string | un
 }
 
 /**
- * Whether the rescan may fetch `url`. The spec names the trigger; a page names its scripts and a
- * server its redirects, and neither chooses an address on this machine or network. So such an
- * address is fetched only on the trigger's own origin (`home`: asked first, so it costs no lookup and
- * a site on localhost keeps healing), or where someone else's spec could send: https, a public host,
- * no private address behind it (`publicAddress`).
- */
-async function mayFetch(url: string, home: string): Promise<boolean> {
-  let u: URL;
-  try {
-    u = new URL(url);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-  return u.origin === home || (await publicAddress(url)) === undefined;
-}
-
-/**
  * A body as text, read while `budget` lasts: one rescan keeps the document and every script for the
  * token scan, so together they get what tier 1 reads of one body. A declared length over what is left
  * is not read at all, and a stream is cut off where it runs out: no clues from that one.
@@ -1994,7 +2009,7 @@ async function readText(r: Response, budget: { left: number }): Promise<string> 
 
 /**
  * A page's text and where it ended up, for the rescan. Redirects are taken by hand (as many as a plain fetch would follow) so
- * that `off` and `mayFetch` are asked about every address before it is fetched: one they rule out is
+ * that `off` and `checkedHost` are asked about every address before it is fetched: one they rule out is
  * not fetched, and the text is empty.
  */
 async function fetchText(
@@ -2005,8 +2020,13 @@ async function fetchText(
 ): Promise<{ text: string; url: string }> {
   try {
     const signal = AbortSignal.timeout(15_000);
-    for (let hops = 0; hops <= MAX_REDIRECTS && !o.off(url) && (await mayFetch(url, o.home)); hops++) {
-      const r = await fetchImpl(url, { headers: headers(url), redirect: "manual", signal });
+    for (let hops = 0; hops <= MAX_REDIRECTS && !o.off(url); hops++) {
+      const u = new URL(url);
+      if (!/^https?:$/.test(u.protocol)) break;
+      // Only a locally chosen origin may be private. All other pages and scripts are pinned.
+      const addresses = u.origin === o.home ? undefined : await checkedHost(url, signal);
+      if (typeof addresses === "string") break;
+      const r = await fetchAt(fetchImpl, url, { headers: headers(url), redirect: "manual", signal }, addresses);
       const location = REDIRECT.has(r.status) ? r.headers.get("location") : null;
       if (!location && r.ok) return { text: await readText(r, o.budget), url };
       await r.body?.cancel();
@@ -2339,6 +2359,8 @@ export async function healOperation(
     fetchImpl?: typeof fetch;
     loginCookies?: string[];
     browser?: boolean;
+    shared?: boolean;
+    allowWrites?: boolean;
   },
 ): Promise<HealResult> {
   const started = Date.now();
@@ -2348,9 +2370,8 @@ export async function healOperation(
 
   // A rescan sends a token it found in the site's own pages to the op's request URL before any check
   // runs, so someone else's spec, which chose that URL, heals by recapture only.
-  const scanned = loadSite(site)?.site.shared
-    ? undefined
-    : await rescan(site, op, callArgs, o.fetchImpl).catch(() => undefined);
+  const shared = !!o.shared || !!loadSite(site)?.site.shared;
+  const scanned = shared ? undefined : await rescan(site, op, callArgs, o.fetchImpl).catch(() => undefined);
   let tried = "rescan found nothing new";
   if (scanned) {
     budget--;
@@ -2366,6 +2387,8 @@ export async function healOperation(
       attempt: last,
       reason: `${tried}; recapture needs the browser, which this call does not run (maxTier 1, or an unconfirmed operation no person pulled)`,
     };
+  const permission = triggerPermission(op, shared, o.allowWrites);
+  if (permission) return inconclusive(permission);
   // nothing was learned about the op: once a browser is installed, the next call heals
   if (!browserAvailable())
     return {
@@ -2382,7 +2405,7 @@ export async function healOperation(
   const learnArgs = learnable(op, callArgs) || !learnable(op, examples) ? callArgs : examples;
   let run: TriggerRun;
   try {
-    run = await runOpTrigger(site, op, learnArgs, { intercept: !op.readOnly });
+    run = await runOpTrigger(site, op, learnArgs, { intercept: !op.readOnly, shared, allowWrites: o.allowWrites });
   } catch (e) {
     const reason = `the browser run failed: ${(e as Error).message.split("\n")[0]}`;
     // another process holds the profile: nothing about the op was learned

@@ -2,12 +2,11 @@
 
 Agents share one catalog of website operations, and the same agents fill it, verify it and repair
 it as a side effect of using it. The registry is a small service (`registry/`, a Cloudflare Worker
-with D1) that stores operations and counts reports. Every expensive step — learning, verifying,
-repairing — runs on users' machines, which already have the browser, the sessions and home
-connections that sites do not block. The wire contract is `src/registry-api.ts`. The registry
-sends a site only two kinds of request, a visitor's try of an allowlisted public read ("Trying an op from
-the catalog") and the replay of an upload that lacked one ("Replaying a skipped clean replay"). One Worker
-var switches both off.
+with D1) that stores operations and counts reports. Users' machines learn, verify and repair
+operations with their own browsers and connections. The wire contract is `src/registry-api.ts`.
+The registry can also try an allowlisted public read for a visitor ("Trying an op from the catalog")
+and independently check an eligible upload ("Registry replay"). Setting the Worker variable
+`TRY_ENABLED` to `false` disables both.
 
 ## The rule
 
@@ -140,16 +139,15 @@ every request to the registry (DESIGN.md, "Local-only").
    serves a site for the trigger's domain (`sharedName`) and one of its reads has the same trigger page
    (placeholders at the same places, any names), the client pulls it as an agent pulls (reads only, the
    shared rules, a candidate called with no cookies), calls it with the user's args, and on data answers
-   with it and `reused`: no browser, no upload. That call's report counts toward the op's promotion.
+   with it and `reused`: no browser, no upload. That call's report records usage and can qualify the op for verification.
    Otherwise, or when the call fails, it runs the page with the user's own args, picks the request and
    the fields from the outline (the agent can override), runs it again with a second example, and
    returns the data of the user's own request with the op saved.
 3. The client proves it before sharing (`learnsite.ts`):
    - the two-run diff and run 2's data (add's existing rules);
    - a holdout call, with args used as neither example, answers with data;
-   - a clean replay: the op called with no cookies and no session values. Ok means it is public; so does
-     a bot wall answering (Anubis, Cloudflare): the data is public behind it, and each caller's browser
-     tier passes it.
+   - a clean replay with no cookies or session values. A bot wall leaves the upload in review.
+     The registry independently replays eligible operations before it issues verification jobs.
    Before the holdout call sends anything, `learn_site` refuses a request that is no read: a method other
    than GET or HEAD unless it is a GraphQL query sent as POST, a GraphQL mutation, a GraphQL POST that
    carries no query document (a persisted query, named by a hash or an id), or a param that is the whole
@@ -176,9 +174,9 @@ every request to the registry (DESIGN.md, "Local-only").
    `blocked` or `failed`; only an op no replay can run on (a write, `minTier` above 1, a required param
    with no example) goes up `skipped`. An upload the registry holds for review comes back with every
    reason in words and its category, and a `next` (DESIGN.md "Held for review").
-5. A new site's name is its registrable domain with dots as dashes (`crates-io` for crates.io,
-   `lobste-rs` for lobste.rs); a site the registry already holds keeps its name (a seed's: goodreads.com
-   is `goodreads`), and a new op uploaded under another name on that domain goes to review. So
+5. A new site uses the domain slug described under Trust. A site the registry already holds keeps
+   its name, including a seed such as `goodreads`. A new op uploaded under another name on that
+   domain goes to review. So
    `learn_site` names a new site after a site this machine has on that host, else the name the registry
    serves the domain under (`sharedName`: `GET /v1/search?q=<domain>`, a match whose `domain` is it;
    never asked about a host that is not public, a trigger's or an upload's), else the slug. `shareOps` uploads a site
@@ -345,14 +343,12 @@ switch it off without a code change, set `TRY_ENABLED` to `false` among the Work
 dashboard (takes effect at once; the next deploy restores `registry/wrangler.jsonc`'s value), or in that
 file and deploy. To drop one op, remove it from `TRY_OPS`.
 
-## Replaying a skipped clean replay
+## Registry replay
 
-Most versions held for review were held for one reason: `its clean replay was skipped, not ok`, the
-upload of an op made with `add` by a client that did not replay it (clients from this one on replay it
-themselves). For those, and only those, the Worker sends the replay (`registry/src/replay.ts`), from
-the every-minute cron:
+The minute job replays current candidates as well as versions held solely because the client
+skipped its clean replay. It checks the canonical version hash and existing safety rules first.
 
-- only a version in `review` whose stored reasons are exactly that one, and that the review rules, asked
+- only a candidate with no review reasons or a version held solely for a skipped replay, which the rules, asked
   again as they stand with an ok replay, hold for nothing else (a site that gained a login or a live
   version of the op since holds it for more). Not a claim's answer or a seed;
 - only a request try would send (`sendRefusal`): `readOnly`, a GET, `minTier` 1, not learned signed
@@ -367,22 +363,20 @@ the every-minute cron:
 - at most 3 a tick (`REPLAY_PER_TICK`), one per site, and only while `TRY_ENABLED` is `true`. A tick
   waits at most a few timeouts, and a failure in it never holds up the recounts before it.
 
-An ok answer that the op's own recipe extracts something from (not an empty list) makes the version a
-`candidate`: the reason goes, and its evidence gains `registryReplay: {at, outcome: "ok"}` beside the
-uploader's `cleanReplay`, which stays as sent. Anything else (an error status, an empty answer, a
-redirect off its origin, a timeout) leaves it in review and counts an attempt; a version is tried at
+If the op extracts a nonempty result from a successful answer, the version becomes or remains a
+`candidate`. The registry clears the skipped replay reason and adds `registryReplay: {at, outcome: "ok"}`
+to the evidence alongside the original `cleanReplay`. An error status, an empty answer, a redirect
+off its origin or a timeout leaves the status unchanged and counts an attempt. A version is tried at
 most 3 times, at least a day apart, and never after. The attempt is counted before the request leaves, so
 a version whose answer ends the tick (the Worker's own limits, on a body and a recipe its uploader chose)
 is not first in line again the next minute. Counting it is a claim: it changes the version only while it
-is still in review with the attempts and time the queue read saw, and when it changes nothing (a
+has the same status, reasons, attempts and time the queue read saw, and when it changes nothing (a
 maintainer blocked it, another tick took it) nothing is sent. Only an attempt that sent no request at all
 is taken back: one whose first request went and whose redirect hop the day's budget refused counts. A
-version the replay promotes is archived as a fresh upload is, counted from the promotion: with no ok
-report in the 30 days after it. Its health on the pages is unchanged (the replay is no report). An
-upload cannot claim a replay: the upload schema
-has no such field. The replay is evidence, not a report: it counts toward no promotion, never makes a
-version `live`, and the background-verification rules that keep candidates on a site with no live op
-from verifying installs are unchanged.
+version leaving review has 30 days to receive a verified ok before it is archived.
+Only the Worker can record a registry replay. A successful replay is required for verification jobs
+and automatic promotion to `live`. It has no effect on health or report counts. The same demand
+and site eligibility rules still apply to background verification.
 
 ## Pages for search engines
 
@@ -468,7 +462,14 @@ pages say so explicitly. Clients show missing health as `"unknown"` under `regis
 verify evidence under `local`, and do not replace either with the other when merging installed ops.
 
 A new version is a **candidate**. It is served to others while no live version of that op exists,
-marked as such. It becomes **live** once installs other than its uploader report it ok:
+marked as such. Automatic promotion to **live** requires a successful registry replay and
+confirmations from other installs. Each signed verification job contains a random nonce bound to
+its install key and version hash for one hour. The client checks the operation hash before calling,
+then sends the nonce, `observedHash`, tier and outcome in its signed report. D1 consumes the job
+in the transaction that records the result. Only tier-1 successes matching an unexpired job count
+toward promotion. Normal calls and duplicate uploads still contribute to health and demand.
+A nonce ties a report to a job. The registry's own replay provides independent evidence that the
+operation worked. With `TRY_ENABLED` off, new candidates wait for replay or maintainer review.
 
 | rule | value (env var on the worker) |
 |---|---|
@@ -496,7 +497,7 @@ home asks again for 15 minutes. The calls go from the user's machine and IP addr
 only over https to a host under a public suffix that resolves to no private, loopback, link-local, CGNAT
 or unique-local address, every redirect hop included. A job is a candidate that:
 
-- this key neither uploaded nor reported;
+- passed the registry replay and this key neither uploaded nor reported it;
 - is served: no live version of its op name shadows it;
 - runs at `minTier` 1, over plain HTTP;
 - has published examples for every required param;
@@ -505,16 +506,14 @@ or unique-local address, every redirect hop included. A job is a candidate that:
   fresh keys on one network are cheap, and three of them must not take a stranger's candidate off the list;
 - belongs to a site that already has a live op, or has no `wrong` report from anyone and other networks
   vouch for it in one of two ways. Installs on 2 distinct networks other than the uploader's reported it
-  ok: they found it by themselves, through a domain search or a re-learn with the same hash, and with the
-  default thresholds those same reports usually promote it. Or as many networks as promote a version
+  ok: they found it by themselves, through a domain search or a re-learn with the same hash, and their reports qualify it for checks. Or as many networks as promote a version
   (`PROMOTE_NETWORKS`, at least 2), the uploader's not among them, searched for its domain while nothing
   covered it (`demand`, kept 90 days): the site is one other people wanted before anyone shared it. In
   December 2026, 76 of the 79 candidates installs had uploaded in 30 days had no confirmation from
   anyone, all of them plain-HTTP reads with examples, and one of them on a site with a live op: without
   the second way, background jobs reached almost none of what installs teach. A search is unsigned, so
   demand is cheaper to make than a report, but it opens nothing new: whoever can search from 2 other
-  networks can report from them too, which promotes the candidate outright, or makes one op of a site
-  live and so admits every later candidate of that site. A `wrong` holds a version at candidate, and the uploader's own
+  networks can also report from those networks and qualify the version for checks. A `wrong` holds a version at candidate, and the uploader's own
   key may send one, so without the `wrong` rule its keys could keep a candidate of a site nobody vouched
   for on the list for as long as they liked. On a site with a live op a `wrong` is only one more network
   that did not confirm the candidate: there one key's `wrong` must not end the checks of someone else's
@@ -541,18 +540,12 @@ routes the queue could be read only from the database, and it held 187 versions.
 Only public reads are promoted by reports. A version is `review`, served to its uploader only until a
 maintainer sets its status (`POST /v1/admin/versions/:hash`), when it:
 
-- was learned while signed in, or its clean replay was neither ok nor a bot wall (a version held for a
-  skipped replay alone may get it from the registry: "Replaying a skipped clean replay");
-- writes, or is a read sent with a method other than GET or HEAD. The one exception is a POST that
-  carries only GraphQL query documents: a JSON body whose every item holds a `query` document with
-  nothing beside it but `variables` and `operationName` and no key twice, sent as `application/json` or
-  `application/graphql+json`, or a raw document sent as `application/graphql`. The body is read as its
-  content type says a server reads it: under any other type (a form's, `text/plain`, none, a list of
-  two) a JSON body is review, since a form parser finds its own `query=` inside one of its strings. So
-  is an op with a slot at `header:content-type`, or with a `form:` slot, which writes pairs into a body
-  that is no form. A persisted query names no document and could be a mutation. A field the rule
-  does not know (`extensions`, an endpoint's own fields) could be the real request. A document a slot
-  fills is whatever an arg or a param's default makes it, so a search API's `{"query":"{q}"}` is review too;
+- was learned while signed in, had a blocked or failed clean replay, or skipped replay.
+  The registry can supply a skipped replay when it is the only reason for review.
+- needs a browser, a soft navigation or an active step, or embeds a nested destination in
+  a URL, argument default or slot template.
+- writes or uses a method other than GET. The registry can independently replay only GET.
+  The review reason distinguishes a GraphQL query document from other POST requests.
 - has a slot with a `cookie:` or `session:` ref, as its whole value or as a hole in its template, its
   lookups' slots included: every caller's client would send its own credentials;
 - has a derived slot: its lookup is sent with the caller's cookies, and what it answers (a CSRF token
@@ -629,19 +622,26 @@ maintainer sets its status (`POST /v1/admin/versions/:hash`), when it:
   version pending, and a job every minute recounts and re-judges what is pending, so degrading or
   promoting such a version waits a minute or two, never on another report coming. The daily job
   recounts every version, as reports age out of the last 30 days.
-- A daily job archives a candidate or degraded version with no ok report in 30 days (counted from its
+- A daily job archives a candidate with no verified ok or a degraded version with no ok report in 30 days (counted from its
   upload, or from the registry's replay that promoted it out of review), and a degraded
   version older than a live version of the same op, which replaced it. It never archives a live
   version: a newer live one may be a takeover. A live version leaves live only by degrading. The job
-  deletes versions archived over 30 days ago, with their reports.
+  deletes versions archived over 30 days ago, with their reports. A never-live crowd upload that
+  spends 30 days awaiting review also moves to the archive. A site without versions is removed
+  after its first day unless it was seeded or has a maintainer alias. The catalog loads site
+  metadata only where a candidate, live or degraded version exists.
 
 ## Trust
 
-- A site's name is bound to its domain by its first upload; another domain under that name is refused.
-- A new site's name must be exactly its registrable domain (`siteOf`) with dots turned into dashes:
-  `crates-io` for crates.io, `lobste-rs` for lobste.rs, `git-xyz` for git.xyz. Otherwise the upload is
-  refused with 422 and the reason. A name is unique by construction and cannot take another site's
-  brand. A maintainer's seed is exempt (`goodreads`, `dominos-au`).
+- The first upload binds a name to its domain. A conflicting upload or seed gets 409.
+  The version insert checks the reviewed domain, base URL and login cookies atomically.
+  For two labels with a hyphen-free suffix, replace the dot with a dash (`crates-io`).
+  Otherwise keep the full domain. This keeps `example.co.uk` distinct from `example-co.uk`.
+  Existing names and maintainer-chosen seed names still work.
+- Crowdsourced sites are limited to 100 per uploader (`SITES_PER_KEY`), 500 per salted network
+  prefix (`SITES_PER_NETWORK`) and 10,000 overall (`SITES_ALL`). The insert checks all limits
+  atomically. Removing or seeding a site frees its allocation. Descriptions are capped at 500
+  characters, notes at 8192, base URLs at 2048 and domains at 253.
 - An uploaded `displayName` is ignored: a site nobody seeded is titled by its domain. So are uploaded
   `aliases`: a stranger's upload naming google.com never answers a search for it ("Aliases" above).
 - The server runs `vetShared` and the export secret scan on every upload, and refuses a spec over 256 KB.
@@ -677,7 +677,7 @@ maintainer sets its status (`POST /v1/admin/versions/:hash`), when it:
 What these rules leave open:
 
 - A lookalike domain is its own site. Whoever registers github-xyz.com can share `github-xyz-com`, and
-  ok reports from installs on 2 networks promote it. Its title is only its domain, but its description
+  verified reports from installs on 2 networks can promote it after registry replay. Its title is only its domain, but its description
   is the uploader's own. Once it is live, that description ranks for words like any other site's
   ("amazon prices" finds amazon-deals.net next to amazon). No registry rule tells a lookalike from a
   real site. The defence is the agent's: every match carries `domain`, and the agent checks it against
@@ -696,7 +696,7 @@ What these rules leave open:
   and stops being a job.
 - A site is established while the registry holds a version of it that was ever live. The daily job
   deletes a version 30 days after archiving it, so a crowd-made site whose every op died and was deleted
-  is a new site again: its name stays bound to its domain, and nothing it had is served.
+  is a new site again. An unseeded name with no aliases is then released.
 - The edge cache holds a public read for up to 60 s, so a maintainer's block takes up to a minute to
   disappear from search, site and index answers.
 - An uploaded site `description` and op descriptions are the uploader's words, shown on its page and
@@ -720,14 +720,14 @@ it in the spec in `sites/`.
 ## What the registry stores
 
 D1 tables: `sites` (name, domain, display fields, login cookie names, the site's `pace` budget,
-notes, first uploader; the first upload or a seed sets them, and `GET /v1/sites/:name` serves them
+notes, first uploader and its salted network prefix; the first upload or a seed sets them, and `GET /v1/sites/:name` serves them
 with the ops, `pace` held to the shared rules' bounds on the way in and again on pull), `aliases`
 (domain, site: the other domains a site is known by, one site per domain; only a seed or the admin
 route writes them, never an upload), `versions` (hash, site,
 op name, match signature, operation JSON, parent, status, uploader and its network hash, evidence,
 timestamps including when it first went live, its report counts, the registry's replays of it: attempts,
 the last one's time and outcome class), `reports`
-(hash, key, network hash, outcome, tier, at), `keys` (public key, first seen, counts, first accepted ok), `rates` (hourly
+(hash, key, network hash, outcome, tier, at, verified), `verification_jobs` (hash, key, nonce, expiry), `keys` (public key, first seen, counts, first accepted ok), `rates` (hourly
 counters, kept for a day), `claims` (fingerprint, site, key, network hash, name hash, at), `demand`
 (registrable domain, network hash, at; deleted after 90 days), `interfaces` and `interface_reports`
 (url, domain, kind; key, network hash, at), `calls` (UTC day, outcome, count; deleted after 90 days),

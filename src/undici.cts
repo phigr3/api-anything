@@ -7,6 +7,7 @@
 type Undici = typeof import("undici");
 
 const undici = {
+  buildConnector: require("undici/lib/core/connect.js") as Undici["buildConnector"],
   Agent: require("undici/lib/dispatcher/agent.js") as Undici["Agent"],
   decompress: require("undici/lib/interceptor/decompress.js") as Undici["interceptors"]["decompress"],
   fetch: require("undici/lib/web/fetch/index.js").fetch as Undici["fetch"],

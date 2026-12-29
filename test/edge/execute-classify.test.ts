@@ -49,7 +49,10 @@ async function onPublicRedirect<T>(run: (opts: typeof t1 & { fetchImpl: typeof f
   const remote = "http://remote.example.test";
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = String(input);
-    const res = await fetch(url.replace(remote, fx.other), init);
+    // Only the test transport maps the public host to this loopback server. A
+    // dispatcher pinned to the original host must never connect to the fixture.
+    const { dispatcher: _pin, ...local } = (init ?? {}) as RequestInit & { dispatcher?: unknown };
+    const res = await fetch(url.replace(remote, fx.other), url.startsWith(remote) ? local : init);
     const location = res.headers.get("location");
     if (location?.startsWith(fx.other)) {
       const headers = new Headers(res.headers);

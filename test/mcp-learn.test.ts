@@ -493,7 +493,7 @@ test("MCP learn_site loads only https pages on a public host; the CLI's learn ta
   assert.match(r.error ?? "", /no capture "none-1"/);
 });
 
-test("a new site is named as the registry names it: the name it serves the domain under, else the domain with dots as dashes", async () => {
+test("a new site is named as the registry names it: the name it serves the domain under, else the unambiguous domain slug", async () => {
   process.env.API_ANYTHING_HOME = mkdtempSync(join(tmpdir(), "aa-learn-name-"));
   const reg = await startRegistry();
   const was = process.env.API_ANYTHING_REGISTRY;
@@ -537,7 +537,7 @@ async function names(
     "hacker-news",
     "a site this machine has on that host",
   );
-  assert.equal((await learn("https://docs.example.co.uk/s?q={q}")).site, "example-co-uk");
+  assert.equal((await learn("https://docs.example.co.uk/s?q={q}")).site, "example.co.uk");
   // a name the user gives is theirs: shareOps uploads it under the registry's name
   assert.equal((await learn("https://crates.io/search?q={q}", "rust")).site, "rust");
   // a local trigger is never shared, so the registry is not asked about it
@@ -617,7 +617,10 @@ function routeExample(base: string): () => void {
   const real = globalThis.fetch;
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
-    return real(url.startsWith(`${EX}/`) ? `${base}${url.slice(EX.length)}` : input, init);
+    if (!url.startsWith(`${EX}/`)) return real(input, init);
+    // This test moves the request to another host. Its public pin cannot be used there.
+    const { dispatcher: _pin, ...local } = (init ?? {}) as RequestInit & { dispatcher?: unknown };
+    return real(`${base}${url.slice(EX.length)}`, local);
   }) as typeof fetch;
   return () => {
     globalThis.fetch = real;

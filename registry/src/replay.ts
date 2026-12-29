@@ -1,11 +1,8 @@
 /**
- * The registry's clean replay of a version held for review only because its uploader's client sent
- * none (an op made with `add` by a client older than 0.6, or one that could not replay it then): once,
- * through try.ts's sender and every one of its guards, with the op's published examples and no cookie
- * or session value. An ok answer the op's own recipe extracts something from supplies the evidence the
- * upload lacked, and the version becomes the candidate its upload would have been with that replay ok.
- * It is no report: it counts toward no promotion and never makes a version live. Anything else leaves
- * it in review; a version is tried at most `ATTEMPTS` times, a day apart at least, then never again.
+ * Independently replay candidates and versions held solely for a missing replay. The Worker
+ * uses the guarded GET sender, published examples and an empty jar. A nonempty answer
+ * establishes eligibility for verification jobs. Only a maintainer or verified reports can
+ * promote the version to live. Attempts are bounded and at least a day apart.
  */
 import { judge } from "../../src/classify.js";
 import { isEmpty } from "../../src/extract.js";
@@ -27,7 +24,7 @@ import {
   type VersionRow,
 } from "./store.js";
 import { fetchCapped, httpsOrigin, limits, OverCap, positive, sendRefusal, type TryEnv, tryEnabled } from "./try.js";
-import { cleanReplayReason, reviewReasons } from "./upload.js";
+import { cleanReplayReason, reviewReasons, versionHash } from "./upload.js";
 
 const DAY = 86_400_000;
 export const ATTEMPTS = 3;
@@ -44,6 +41,7 @@ const SKIPPED_ONLY = JSON.stringify([cleanReplayReason({ cleanReplay: "skipped" 
  */
 async function unreplayable(env: TryEnv, v: VersionRow, op: Operation): Promise<string | undefined> {
   if (v.uploader === "seed" || v.claim) return "not an install's upload";
+  if ((await versionHash(v.site, op)) !== v.hash) return "the stored version changed";
   const row = await getSite(env.DB, v.site);
   if (!row) return "its site is gone";
   const site = context(row);
@@ -131,7 +129,7 @@ export async function replaySkipped(env: TryEnv, now: number): Promise<void> {
     tried++;
     if (outcome === "ok") {
       const evidence = JSON.parse(v.evidence) as Evidence;
-      await promoteReplayed(db, v.hash, SKIPPED_ONLY, { ...evidence, registryReplay: { at, outcome: "ok" } }, at);
+      await promoteReplayed(db, v, SKIPPED_ONLY, { ...evidence, registryReplay: { at, outcome: "ok" } }, at);
     } else await markReplay(db, v.hash, outcome);
     if (spent) break;
   }

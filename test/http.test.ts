@@ -1163,6 +1163,25 @@ test("a checked connection uses only its supplied address and keeps the original
   assert.equal(await r.text(), host);
 });
 
+test("a checked connection accepts the same mapped IP and rejects a different peer before sending", async (t) => {
+  const sent: string[] = [];
+  const local = createServer((req, res) => {
+    sent.push(req.url!);
+    res.end("ok");
+  });
+  await new Promise<void>((resolve) => local.listen(0, "127.0.0.1", resolve));
+  t.after(() => local.close());
+  // A literal host bypasses lookup, so this exercises the check on the connected socket itself.
+  const origin = `http://127.0.0.1:${(local.address() as AddressInfo).port}`;
+  const r = await fetchAt(siteFetch, `${origin}/allowed`, {}, ["0:0:0:0:0:ffff:7f00:1"]);
+  assert.equal(await r.text(), "ok");
+  await assert.rejects(
+    fetchAt(siteFetch, `${origin}/blocked`, {}, ["127.0.0.2"]),
+    (e: Error) => e.cause instanceof Error && e.cause.message === "the peer was not in the approved DNS result",
+  );
+  assert.deepEqual(sent, ["/allowed"]);
+});
+
 test("checked sends pass a connection dispatcher on the first request, on retries and on redirects", async () => {
   const before = resolver.lookup;
   try {

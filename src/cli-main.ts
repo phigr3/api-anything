@@ -40,19 +40,7 @@ import { LockBusy } from "./lock.js";
 import type { Outline, outline as Outliner } from "./outline.js";
 import type { ResultView } from "./results.js";
 import { onPlaintext, plaintextWarning, SealError } from "./seal.js";
-import {
-  besideOrigins,
-  captureLive,
-  credentialArgs,
-  credentialsOf,
-  literalCredentials,
-  opPages,
-  opUrls,
-  ownTexts,
-  redact,
-  scanSecrets,
-  serializedCredentialHits,
-} from "./secrets.js";
+import { captureLive, credentialArgs, credentialsOf, literalCredentials, redact, scanSecrets } from "./secrets.js";
 import { loadSession, placeholders } from "./session.js";
 import type { Agent } from "./setup.js";
 import { refreshSkills } from "./skill.js";
@@ -276,6 +264,7 @@ const OPTIONS = {
   "local-only": { type: "boolean" },
   "no-local-only": { type: "boolean" },
   pin: { type: "boolean" },
+  "from-here": { type: "boolean" },
   "share-only": { type: "boolean" },
   "no-learn": { type: "boolean" },
   paging: { type: "string" },
@@ -286,6 +275,7 @@ const OPTIONS = {
   port: { type: "string" },
   cors: { type: "string", multiple: true },
   "public-url": { type: "string" },
+  chatgpt: { type: "boolean" },
   "max-concurrent": { type: "string" },
   wait: { type: "string" },
   days: { type: "string" },
@@ -1821,7 +1811,7 @@ async function cmdOps({ pos, v }: Parsed): Promise<number> {
       throw new Fail("--url must not carry a username or password", "serve needs no credentials in its URL");
     if (/[?#]/.test(parsed.href))
       throw new Fail("--url must not carry a query or fragment", "use the base URL of api-anything serve");
-    const [{ createToolset }, { MAX_OP_PATHS, openApiDocument }] = await Promise.all([
+    const [{ createToolset }, { hasOpenApiCredentials, openApiDocument }] = await Promise.all([
       load(import("./mcp.js")),
       load(import("./openapi.js")),
     ]);
@@ -1833,21 +1823,7 @@ async function cmdOps({ pos, v }: Parsed): Promise<number> {
       sites: [site.name],
     });
     const text = `${JSON.stringify(doc, null, 2)}\n`;
-    const session = loadSession(site.name);
-    const reads = site.operations.filter((op) => op.readOnly).slice(0, MAX_OP_PATHS);
-    const pages = [...reads.flatMap((op) => opPages(op)), ...(session.pages ?? [])];
-    const live = credentialsOf(besideOrigins(session, [site.baseUrl, ...reads.flatMap(opUrls)], pages));
-    const own = [site, ...reads].flatMap(ownTexts);
-    // Check args before schema wrapping splits tokens that the cookie-part scan recognizes on their own.
-    if (
-      scanSecrets(
-        reads.map(({ params }) => ({ params })),
-        live,
-        undefined,
-        own,
-      ).secrets.length ||
-      serializedCredentialHits(text, live, own).length
-    )
+    if (hasOpenApiCredentials(site, text))
       throw new Fail(
         "refusing to export: live credentials in the OpenAPI document",
         "remove them from the spec, notes or --url, or export from a home without that session",
@@ -2164,15 +2140,17 @@ async function cmdSetup({ v }: Parsed): Promise<number> {
       "api-anything setup --yes --verify (add --share-only to change nothing else)",
     );
   const dryRun = !!v["dry-run"];
+  if (v["from-here"] && v.pin)
+    throw new Fail("--from-here and --pin select different servers", "choose the local CLI or a pinned npm release");
   if (v["share-only"]) {
     if (share === undefined && verify === undefined && offline === undefined)
       throw new Fail(
         "--share-only records answers: pass --yes or --no-share, --verify or --no-verify, or --local-only or --no-local-only with it",
         "api-anything setup --help",
       );
-    if (v.agents || v.pin)
+    if (v.agents || v.pin || v["from-here"])
       throw new Fail(
-        "--share-only touches no agent: --agents and --pin need a setup without it",
+        "--share-only touches no agent: --agents, --pin and --from-here need a setup without it",
         "api-anything setup --help",
       );
     if (offline !== undefined && !dryRun) setLocalOnly(offline);
@@ -2197,6 +2175,7 @@ async function cmdSetup({ v }: Parsed): Promise<number> {
     verify,
     localOnly: offline,
     pin: v.pin,
+    fromHere: v["from-here"] ? entry : undefined,
     ask: tty ? askYesNo : undefined,
   });
   out(r);
@@ -2301,7 +2280,7 @@ async function cmdServe({ v }: Parsed): Promise<number> {
   if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1)
     throw new Fail(`--max-concurrent ${v["max-concurrent"]}: not a count`, "a whole number, at least 1");
   const waitMs = waitOf(v, "serve");
-  const filesDir = await serverFilesDir(v);
+  const filesDir = v.chatgpt ? v["files-dir"] : await serverFilesDir(v);
   const cors = (v.cors ?? []).flatMap((c) => list(c));
   try {
     cors.forEach(originOf);
@@ -2310,32 +2289,34 @@ async function cmdServe({ v }: Parsed): Promise<number> {
     throw new Fail((e as Error).message, "api-anything serve --help");
   }
   const base = `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
+  const options = { sites, publicUrl: v["public-url"], allowWrites: v["allow-writes"], filesDir, chatgpt: v.chatgpt };
   if (v["print-config"]) {
-    process.stdout.write(`${serveExamples(v["public-url"] ?? base)}\n`);
+    const text = v.chatgpt
+      ? (await load(import("./chatgpt.js"))).chatgptActions(options).text
+      : serveExamples(v["public-url"] ?? base);
+    process.stdout.write(`${text}\n`);
     return 0;
   }
-  const { token, file } = serveToken();
+  const tokenEnv = v.chatgpt ? "API_ANYTHING_CHATGPT_TOKEN" : "API_ANYTHING_TOKEN";
+  const { token, file } = serveToken(v.chatgpt);
   guardProcess();
   const served = await serve({
     host,
     port,
-    allowWrites: v["allow-writes"],
-    sites,
-    filesDir,
+    ...options,
     cors,
     token,
     maxConcurrent,
     ...(waitMs !== undefined ? { waitMs } : {}),
-    ...(v["public-url"] ? { publicUrl: v["public-url"] } : {}),
   });
   const url = v["public-url"] ? new URL(v["public-url"]).origin : served.url;
   out({
     ok: true,
     version: VERSION,
     url,
-    mcp: `${url}/mcp`,
+    ...(v.chatgpt ? { chatgpt: true } : { mcp: `${url}/mcp` }),
     openapi: `${url}/openapi.json`,
-    ...(file ? { tokenFile: file } : { tokenEnv: "API_ANYTHING_TOKEN" }),
+    ...(file ? { tokenFile: file } : { tokenEnv }),
   });
   if (!isLoopback(host))
     process.stderr.write(
@@ -2343,7 +2324,7 @@ async function cmdServe({ v }: Parsed): Promise<number> {
     );
   if (process.stderr.isTTY)
     process.stderr.write(
-      `api-anything serve: send Authorization: Bearer <token>; the token is ${file ? `in ${file}` : "API_ANYTHING_TOKEN"}\n`,
+      `api-anything serve: send Authorization: Bearer <token>; the token is ${file ? `in ${file}` : tokenEnv}\n`,
     );
   const [{ settle }, { closeBrowser, keepBrowserWarm }] = await Promise.all([
     import("./report.js"),
@@ -2510,6 +2491,7 @@ const COMMANDS: Record<string, { run: (p: Parsed) => number | Promise<number>; f
       "no-learn",
       "cors",
       "public-url",
+      "chatgpt",
       "max-concurrent",
       "wait",
       "print-config",
@@ -2525,6 +2507,7 @@ const COMMANDS: Record<string, { run: (p: Parsed) => number | Promise<number>; f
       "local-only",
       "no-local-only",
       "pin",
+      "from-here",
       "share-only",
       "agents",
       "dry-run",

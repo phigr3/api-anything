@@ -46,10 +46,12 @@ export function printConfig(l: Launch): string {
     `  claude mcp add --scope user ${envFlags("-e")}${name} -- ${words}`,
     "Codex (an older Codex stops a tool call at 60 s: tool_timeout_sec in ~/.codex/config.toml raises it):",
     `  codex mcp add ${name} ${envFlags("--env")}-- ${words}`,
+    "GitHub Copilot CLI:",
+    `  copilot mcp add ${envFlags("--env")}${name} -- ${words}`,
     // Gemini reads the command as a positional of its own, and what follows -- as its args, never as Gemini's flags
     "Gemini CLI:",
     `  gemini mcp add --scope user ${envFlags("-e")}${name} ${sh(l.command)} -- ${args}`,
-    "VS Code:",
+    "VS Code: GitHub Copilot Chat",
     `  code --add-mcp ${sh(JSON.stringify({ name, type: "stdio", ...entry }))}`,
     "Cursor: merge into ~/.cursor/mcp.json (or .cursor/mcp.json in a project):",
     `  ${servers}`,

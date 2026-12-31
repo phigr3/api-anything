@@ -12,6 +12,7 @@ Copy the file for your client. All of them start the same server, `npx -y api-an
 | VS Code | [vscode.json](vscode.json) | `mcp.json`. It uses `servers`, not `mcpServers` |
 | Cline | [cline.json](cline.json) | Cline's MCP settings file, under MCP Servers, Configure |
 | Codex | [codex.toml](codex.toml) | `~/.codex/config.toml`. Or `codex mcp add api-anything -- npx -y api-anything mcp` |
+| GitHub Copilot CLI | [copilot.json](copilot.json) | `~/.copilot/mcp-config.json` or `$COPILOT_HOME/mcp-config.json`. Use the VS Code example for Copilot Chat in VS Code. |
 
 `npx -y api-anything setup` adds the server for you where it finds the client. [docs/CLIENTS.md](../../../docs/CLIENTS.md)
 has one-click install links and the fixes for a desktop app that cannot find `npx`.
@@ -23,8 +24,9 @@ node check.mjs
 starts the server from each file here and asks it for its tools, so a typo in a copy you edited shows up
 before you open the client.
 
-**Tested:** `check.mjs` passes for all seven files, each of which starts the server and lists its 11 tools, and
-`codex.toml` parses as TOML. I did not open any of the clients, so the file locations come from each client's
-own docs and from `docs/CLIENTS.md`. Windsurf's docs moved to Devin's in late 2026 and now name
+For a fork, use [setup with `--from-here`](../../../docs/CLIENTS.md#codex-copilot-and-chatgpt-from-this-fork)
+to launch your build. A [private GPT in ChatGPT](../../../docs/SERVE.md#chatgpt-actions) connects over HTTPS.
+
+Windsurf's docs moved to Devin's in late 2026 and now name
 `.devin/mcp_config.json` for a project and `~/.config/devin/mcp_config.json` for the user; older builds used
 `~/.codeium/windsurf/mcp_config.json`. I did not confirm the Windsurf file shape in the app.

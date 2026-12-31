@@ -29,7 +29,10 @@ network) is a separate setting and stays off. Add `--verify` only if the user as
 ## 3. Run setup
 
 Name the agent you are with `--agents`: `claude-code`, `codex`, `cursor`, `claude-desktop`,
-`gemini` or `vscode`.
+`gemini`, `copilot` (GitHub Copilot CLI) or `vscode` (Copilot Chat in VS Code).
+
+For this fork, use `node dist/cli.js setup --from-here --agents <agent>` from a persistent build.
+For a private GPT in ChatGPT, see [GPT Actions](docs/SERVE.md#chatgpt-actions).
 
 ```sh
 npx -y api-anything setup --agents claude-code --yes        # or --no-share

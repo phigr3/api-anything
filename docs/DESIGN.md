@@ -3330,7 +3330,7 @@ independent alternative.
     and no response samples are gathered for discovery. A shape stripped on export leaves the
     corresponding hints unknown. A learned `null` also stays unknown: the shape uses it for a
     field absent from some items, not only a JSON null.
-  - `setup [--agents <list>|all] [--yes|--no-share] [--verify|--no-verify] [--local-only|--no-local-only] [--pin] [--share-only] [--dry-run]`
+  - `setup [--agents <list>|all] [--yes|--no-share] [--verify|--no-verify] [--local-only|--no-local-only] [--pin|--from-here] [--share-only] [--dry-run]`
     (`setup.ts`) connects agents only by a choice: `--agents` (`all` is every agent found but
     Hermes), or on a terminal one question listing the agents found, `Connect API Anything to: 1)
     Claude Code 2) Codex ... [Enter = all, numbers like 1,3, n = none]`; the person typed `setup`, so
@@ -3361,6 +3361,10 @@ independent alternative.
     a pinned entry keeps its pin. `mcp --print-config --pin` prints the pinned form, and `status`
     (no site) adds `configs`: each agent config with an api-anything entry and its pin (`false` for
     unpinned, `custom` for an entry setup did not write).
+    GitHub Copilot CLI (`copilot`) uses its own `mcp-config.json` and skill under
+    `COPILOT_HOME` or `~/.copilot`. Copilot Chat in VS Code uses `vscode`.
+    `--from-here` writes absolute paths to Node and the local CLI so an unpublished build can
+    run in every supported client. A direct launch counts as custom on later npm-based runs.
   - All output is JSON-first, compact, and ends with a `next` hint on failure.
   - A call's result says what happened in fields as well as prose: `retry` (`safe`, `after_wait`,
     `after_fix`, `no`), `retryAfterMs`, `nextCall` (`{action, site, op}`, with `mode` for a window
@@ -3768,6 +3772,10 @@ independent alternative.
     description starts with `SHARED_NOTE`, as a per-op tool's does. `--sites` narrows the paths
     and the per-op MCP tools, not what `/v1/call` reaches: the endpoints are the tools, and the
     tools reach every installed site.
+  - **Private GPT Actions** (`serve --chatgpt`) require explicit sites and an HTTPS origin.
+    The server derives an allowlist from the schema at startup and accepts those reads,
+    its own jobs and results, health and the authenticated schema. It uses a separate key.
+    `--print-config` exports the same schema offline. See [ChatGPT Actions](SERVE.md#chatgpt-actions).
   - **The OpenAPI export** (`api-anything ops <site> --openapi`) is that document narrowed to one
     site's read paths, written without starting a server or sending a request. Its `servers[0].url`
     is `--url` (default `http://127.0.0.1:8787`): a client generated from it in any language calls

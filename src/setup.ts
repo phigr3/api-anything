@@ -86,7 +86,16 @@ function ownEntry(e: Current | undefined): { npx: string; pkg: string; pin?: str
   return m ? { npx, pkg, ...(m[1] ? { pin: m[1] } : {}) } : undefined;
 }
 
-export const AGENTS = ["claude-code", "codex", "cursor", "claude-desktop", "hermes", "gemini", "vscode"] as const;
+export const AGENTS = [
+  "claude-code",
+  "codex",
+  "cursor",
+  "claude-desktop",
+  "hermes",
+  "gemini",
+  "vscode",
+  "copilot",
+] as const;
 export type Agent = (typeof AGENTS)[number];
 const LABEL: Record<Agent, string> = {
   "claude-code": "Claude Code",
@@ -96,6 +105,7 @@ const LABEL: Record<Agent, string> = {
   hermes: "Hermes",
   gemini: "Gemini CLI",
   vscode: "VS Code",
+  copilot: "GitHub Copilot CLI",
 };
 
 /** Where a desktop app keeps its settings: Application Support, %APPDATA%, or the XDG config folder. */
@@ -111,6 +121,9 @@ export const paths = {
   claudeSkill: skillDirs.claude,
   codexHome: () => process.env.CODEX_HOME || join(homedir(), ".codex"),
   codexToml: () => join(paths.codexHome(), "config.toml"),
+  copilotHome: () => process.env.COPILOT_HOME || join(homedir(), ".copilot"),
+  copilotJson: () => join(paths.copilotHome(), "mcp-config.json"),
+  copilotSkill: () => join(paths.copilotHome(), "skills", NAME),
   agentsSkill: skillDirs.agents,
   cursorJson: () => join(homedir(), ".cursor", "mcp.json"),
   desktopJson: () => join(appData(), "Claude", "claude_desktop_config.json"),
@@ -126,6 +139,7 @@ export const paths = {
 const SKILL_DIR: Partial<Record<Agent, () => string>> = {
   "claude-code": paths.claudeSkill,
   codex: paths.agentsSkill,
+  copilot: paths.copilotSkill,
   cursor: paths.agentsSkill,
   hermes: paths.hermesSkill,
   gemini: paths.agentsSkill,
@@ -158,6 +172,7 @@ export function detect(): Agent[] {
   const seen: Record<Agent, boolean> = {
     "claude-code": !!onPath("claude") || any(paths.claudeJson()),
     codex: !!onPath("codex") || any(paths.codexToml(), join(paths.codexHome(), "auth.json")),
+    copilot: !!onPath("copilot") || any(paths.copilotJson(), join(paths.copilotHome(), "config.json")),
     // Cursor writes argv.json on first launch, Claude Desktop its config.json
     cursor: !!onPath("cursor") || any(paths.cursorJson(), join(dirname(paths.cursorJson()), "argv.json")),
     "claude-desktop": any(paths.desktopJson(), join(dirname(paths.desktopJson()), "config.json")),
@@ -182,7 +197,10 @@ type Status = "added" | "unchanged" | "updated" | "kept" | "would add" | "would 
 interface Write {
   dryRun: boolean;
   pin: boolean;
+  here?: Entry;
 }
+
+const commandFor = (w: Write, gui = false) => w.here ?? launch(gui ? guiServer(w.pin) : serverEntry(w.pin));
 
 export interface AgentResult {
   agent: Agent;
@@ -237,6 +255,7 @@ type Current = { command?: unknown; args?: unknown; env?: unknown };
  * the user, may have put them there.
  */
 function change(cur: Current, want: Entry, w: Write): { run?: Entry; path?: string } {
+  if (w.here) return { run: w.here };
   const { npx, pkg } = ownEntry(cur)!;
   const run = launch({ command: npx, args: ["-y", w.pin ? ownEntry(want)!.pkg : pkg, "mcp"] });
   const env = cur.env as Record<string, unknown> | undefined;
@@ -321,7 +340,7 @@ function jsonServer(
   agent: Agent,
   file: string,
   w: Write,
-  entry: Entry & { type?: string } = launch(serverEntry(w.pin)),
+  entry: Entry & { type?: string; tools?: string[] } = commandFor(w),
   key = "mcpServers",
 ): AgentResult {
   const cfg = readJsonFile(file);
@@ -437,7 +456,7 @@ const setLines = (body: string, sep: ":" | "=", values: Record<string, string>) 
 function codexServer(w: Write): AgentResult {
   const file = paths.codexToml();
   const text = existsSync(file) ? readFileSync(file, "utf8") : "";
-  const want = launch(serverEntry(w.pin));
+  const want = commandFor(w);
   const cur = codexEntry(text);
   const how = existing(cur, want, w);
   if (cur && how !== "update") return left("codex", file, cur, how!);
@@ -461,7 +480,7 @@ function codexServer(w: Write): AgentResult {
 function claudeCodeServer(w: Write): AgentResult {
   const file = paths.claudeJson();
   const cur = entryIn(readJsonFile(file));
-  const want = launch(serverEntry(w.pin));
+  const want = commandFor(w);
   if (!cur && startable("claude"))
     return viaCli(
       "claude-code",
@@ -564,7 +583,7 @@ function hermesEntryLines(e: Entry): string[] {
 function hermesServer(w: Write): AgentResult {
   const file = paths.hermesYaml();
   const text = existsSync(file) ? readFileSync(file, "utf8") : "";
-  const entry = launch(guiServer(w.pin));
+  const entry = commandFor(w, true);
   const cur = hermesEntry(text);
   const how = existing(cur, entry, w);
   if (cur && how !== "update") return left("hermes", file, cur, how!);
@@ -593,13 +612,15 @@ function hermesServer(w: Write): AgentResult {
 }
 
 function server(agent: Agent, w: Write): AgentResult {
-  const shell = launch(serverEntry(w.pin));
-  const gui = launch(guiServer(w.pin));
+  const shell = commandFor(w);
+  const gui = commandFor(w, true);
   switch (agent) {
     case "claude-code":
       return claudeCodeServer(w);
     case "codex":
       return codexServer(w);
+    case "copilot":
+      return jsonServer(agent, paths.copilotJson(), w, { type: "local", tools: ["*"], ...shell });
     case "cursor":
       return jsonServer("cursor", paths.cursorJson(), w, gui);
     case "claude-desktop":
@@ -660,6 +681,7 @@ function configEntry(agent: Agent): { file: string; entry?: { command?: unknown;
   const read: Record<Agent, () => { file: string; entry?: { command?: unknown; args?: unknown } }> = {
     "claude-code": () => ({ file: paths.claudeJson(), entry: json(paths.claudeJson()) }),
     codex: () => ({ file: paths.codexToml(), entry: codexEntry(text(paths.codexToml())) }),
+    copilot: () => ({ file: paths.copilotJson(), entry: json(paths.copilotJson()) }),
     cursor: () => ({ file: paths.cursorJson(), entry: json(paths.cursorJson()) }),
     "claude-desktop": () => ({ file: paths.desktopJson(), entry: json(paths.desktopJson()) }),
     hermes: () => ({ file: paths.hermesYaml(), entry: hermesEntry(text(paths.hermesYaml())) }),
@@ -709,6 +731,8 @@ export interface SetupOptions {
   localOnly?: boolean;
   /** pin every entry written to this version (--pin) */
   pin?: boolean;
+  /** Launch this copy directly, including unpublished changes in a checkout. */
+  fromHere?: string;
   /** asks a yes/no question with its default; given only when a person can answer (a TTY) */
   ask?: (question: string, yes: boolean) => Promise<boolean>;
 }
@@ -732,11 +756,17 @@ export interface SetupResult {
   localOnly: boolean;
   /** the version this run pins entries to (--pin) */
   pin?: string;
+  fromHere?: string;
 }
 
 export async function setup(o: SetupOptions = {}): Promise<SetupResult> {
   const dryRun = !!o.dryRun;
   const w: Write = { dryRun, pin: !!o.pin };
+  if (o.fromHere) {
+    const { launchOf } = await import("./clients.js");
+    const { command, args } = launchOf(o.fromHere, []);
+    w.here = { command, args };
+  }
   const found = detect();
   const offer = found.filter(ASKED_FOR);
   let selection: Selection;
@@ -762,7 +792,7 @@ export async function setup(o: SetupOptions = {}): Promise<SetupResult> {
         : selection === "none"
           ? "found, not connected: no terminal to ask"
           : "found, not chosen",
-      command: `api-anything setup --agents ${agent}${w.pin ? " --pin" : ""}`,
+      command: `api-anything setup --agents ${agent}${w.pin ? " --pin" : w.here ? " --from-here" : ""}`,
     }));
   const skills = agents.flatMap((a) =>
     a.skillDir && (a.skill === "installed" || a.skill === "updated" || a.skill === "unchanged") ? [a.skillDir] : [],
@@ -800,6 +830,7 @@ export async function setup(o: SetupOptions = {}): Promise<SetupResult> {
     ...answers,
     localOnly: offline,
     ...(w.pin ? { pin: VERSION } : {}),
+    ...(o.fromHere ? { fromHere: o.fromHere } : {}),
   };
 }
 
@@ -964,6 +995,7 @@ export function summary(r: SetupResult): string {
   else if (!lines.length) lines.push("  No agent connected.");
   return [
     `api-anything setup${r.dryRun ? " (dry run: nothing was changed)" : ""}`,
+    ...(r.fromHere ? [`  Local server entry for new and updated connections: ${r.fromHere}`] : []),
     ...lines,
     `  Browser: ${r.browser.available ? `${r.browser.name} found` : "none found; install Chrome, Brave, Edge or Chromium to learn new sites"} (needed only to learn sites)`,
     ...answersSummary(r).map((l) => `  ${l}`),

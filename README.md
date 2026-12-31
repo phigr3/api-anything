@@ -86,8 +86,20 @@ Pick your agent, restart it, and ask:
 
 > Find a ramen place in Vancouver with at least 4.7 stars, and the cheapest flight there from SFO on April 15.
 
-Setup knows Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI and VS Code, and Hermes with
-`--agents hermes`.
+Setup supports Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI, GitHub Copilot CLI,
+VS Code with Copilot Chat and Hermes (by request with `--agents hermes`).
+
+**Using this fork with Codex or GitHub Copilot?** From the checkout, run `npm ci` once. Then
+connect the clients you use. `--from-here` runs this build directly. Keep the checkout in place.
+
+```sh
+node dist/cli.js setup --from-here --agents codex,copilot,vscode --no-share
+```
+
+For **ChatGPT**, [connect a private GPT through Actions](docs/SERVE.md#chatgpt-actions).
+The server accepts only the reads you select and uses a separate key.
+See [client configs](docs/CLIENTS.md) for individual setup commands or follow the
+[German instructions for ChatGPT, GitHub Copilot and Codex](docs/ASSISTENTEN.md).
 
 [![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=api-anything&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImFwaS1hbnl0aGluZyIsIm1jcCJdfQ%3D%3D) [![Install in VS Code](https://img.shields.io/badge/Install%20in-VS%20Code-0098FF?logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect/mcp/install?name=api-anything&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22api-anything%22%2C%22mcp%22%5D%7D)
 

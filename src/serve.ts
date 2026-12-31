@@ -18,6 +18,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod";
 import { idleWork } from "./background.js";
+import { chatgptActions } from "./chatgpt.js";
 import { Jobs, Permits } from "./jobs.js";
 import {
   BUSY_RETRY_MS,
@@ -49,6 +50,8 @@ export const MAX_CONCURRENT = 8;
 const IDLE_MS = 120_000;
 
 export interface ServeOptions extends Pick<ServerOptions, "allowWrites" | "sites" | "filesDir" | "waitMs" | "run"> {
+  /** Expose only the selected reads as private GPT Actions. */
+  chatgpt?: boolean;
   /** calls running at once; one more is answered 429 at once. Default MAX_CONCURRENT */
   maxConcurrent?: number;
   /** how long an idle socket stays open; default 120 s */
@@ -77,16 +80,17 @@ export interface Served {
 const LOOPBACK = /^(127\.\d+\.\d+\.\d+|::1|localhost)$/i;
 export const isLoopback = (host: string) => LOOPBACK.test(host);
 
-export const tokenFile = () => join(home(), "serve-token");
+export const tokenFile = (chatgpt = false) => join(home(), chatgpt ? "chatgpt-token" : "serve-token");
 
 /**
  * The token every request but the health check carries: API_ANYTHING_TOKEN, else the one in
  * ~/.api-anything/serve-token, made on first start (32 random bytes, hex, readable by the user only).
  */
-export function serveToken(): { token: string; file?: string } {
-  const fromEnv = process.env.API_ANYTHING_TOKEN?.trim();
+export function serveToken(chatgpt = false): { token: string; file?: string } {
+  // A key stored by a hosted GPT must never be the default key of the unrestricted local server.
+  const fromEnv = (chatgpt ? process.env.API_ANYTHING_CHATGPT_TOKEN : process.env.API_ANYTHING_TOKEN)?.trim();
   if (fromEnv) return { token: fromEnv };
-  const file = tokenFile();
+  const file = tokenFile(chatgpt);
   const read = () => {
     const t = readFileSync(file, "utf8").trim();
     if (!t) throw new Error(`${file} is empty: delete it and start again`);
@@ -327,7 +331,7 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
   armSitePool();
   const host = o.host ?? "127.0.0.1";
   const allowWrites = !!o.allowWrites;
-  const token = o.token ?? serveToken().token;
+  const token = o.token ?? serveToken(o.chatgpt).token;
   const cors = new Set((o.cors ?? []).map(originOf));
   const publicUrl = o.publicUrl ? new URL(o.publicUrl) : undefined;
   const log = o.log ?? ((line: string) => process.stderr.write(`${line}\n`));
@@ -342,7 +346,7 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
   const permits = new Permits(maxConcurrent);
   const serverOptions: ServerOptions = {
     allowWrites,
-    sites: o.sites ?? [],
+    sites: o.chatgpt ? [] : (o.sites ?? []),
     ...(o.filesDir !== undefined ? { filesDir: o.filesDir } : {}),
     waitMs,
     jobs,
@@ -350,9 +354,10 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
     ...(o.run ? { run: o.run } : {}),
   };
   const tools = createToolset(serverOptions);
+  const actions = o.chatgpt ? chatgptActions(o, tools) : undefined;
   // `serve --no-learn` turns learnTool off before this, as `mcp --no-learn` does
-  const learn = !!tools.input("learn_site", {});
-  const idle = idleWork();
+  const learn = !actions && !!tools.input("learn_site", {});
+  const idle = actions ? undefined : idleWork();
 
   const sessions = new Map<string, { transport: StreamableHTTPServerTransport; used: number }>();
   let active = 0;
@@ -389,10 +394,12 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
   };
   const has = { writes: allowWrites, learn };
   /** A tool's answer over REST: data as call() returns it, a nextRequest, and 429 for a full server. */
-  const answer = (res: ServerResponse, r: Reply) =>
-    isBusy(r)
-      ? send(res, 429, recordsAnswer(r), { "retry-after": String(Math.ceil(BUSY_RETRY_MS / 1000)) })
-      : send(res, 200, withNextRequest(recordsAnswer(r), has));
+  const answer = (res: ServerResponse, r: Reply) => {
+    const body = recordsAnswer(r);
+    if (isBusy(r)) return send(res, 429, body, { "retry-after": String(Math.ceil(BUSY_RETRY_MS / 1000)) });
+    if (actions && isObject(body)) actions.remember(body.resultId);
+    send(res, 200, withNextRequest(body, has));
+  };
   const runTool = async (res: ServerResponse, name: string, value: unknown) =>
     answer(res, await tools.run(name, input(name, value)));
 
@@ -456,11 +463,12 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
       if (!methods.includes(method)) throw new HttpError(405, `${path} takes ${methods.join(", ")}`);
     };
 
-    if (path === "/mcp") return mcp(req, res);
     if (path === "/openapi.json") {
       only("GET");
-      return sendJson(res, 200, openApiBody());
+      return sendJson(res, 200, actions?.text ?? openApiBody());
     }
+    if (actions && !actions.allows(path, parts)) throw new HttpError(404, "not found");
+    if (path === "/mcp") return mcp(req, res);
     if (parts[0] !== "v1") throw new HttpError(404, "not found");
     const [, what, a, b, ...rest] = parts;
     if (rest.length) throw new HttpError(404, "not found");
@@ -479,6 +487,8 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
       if (what === "write" && !tools.callWrite) throw new HttpError(404, "not found: writes need serve --allow-writes");
       only("POST");
       const raw = objectBody(await readBody(req));
+      if (actions && Object.keys(raw).some((k) => !["args", "view", "maxTier"].includes(k)))
+        throw new HttpError(400, "GPT Actions take args, view and maxTier only");
       const parsed: z.infer<typeof WriteBody> = parse(what === "write" ? WriteBody : CallBody, raw);
       const { maxTier, args, view, again, idempotencyKey, file } = parsed;
       const extra = maxTier ? { maxTier } : {};
@@ -547,7 +557,7 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
     let path = (req.url ?? "/").split("?")[0]!;
     let stream = false;
     active++;
-    idle.touch();
+    idle?.touch();
     res.once("finish", () => log(`${req.method} ${path} ${res.statusCode} ${Date.now() - started}ms`));
     try {
       let url: URL;
@@ -559,7 +569,7 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
       path = url.pathname;
       // a GET /mcp is the server's event stream, open as long as the client stays: not an answer to
       // wait for at shutdown, and quiet for as long as the server has nothing to say
-      stream = url.pathname === "/mcp" && req.method === "GET";
+      stream = !actions && url.pathname === "/mcp" && req.method === "GET";
       if (stream) active--;
       req.socket.setTimeout(stream ? 0 : idleMs);
       const hostHeader = (req.headers.host ?? "").toLowerCase();
@@ -642,7 +652,7 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
       while (active > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
       await Promise.all([...sessions.values()].map((s) => s.transport.close().catch(() => undefined)));
       server.closeAllConnections();
-      idle.stop();
+      idle?.stop();
     })());
 
   return { server, host, port, url: `http://${hostPart}:${port}`, close };

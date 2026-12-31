@@ -18,7 +18,17 @@ import {
   listOperationsSchema,
   opDataSchema,
 } from "./schema.js";
-import type { Operation } from "./spec.js";
+import {
+  besideOrigins,
+  credentialsOf,
+  opPages,
+  opUrls,
+  ownTexts,
+  scanSecrets,
+  serializedCredentialHits,
+} from "./secrets.js";
+import { loadSession } from "./session.js";
+import type { Operation, Site } from "./spec.js";
 import { listSites, siteNotes, specOf } from "./store.js";
 import { VERSION } from "./version.js";
 import { SHARED_NOTE } from "./vet.js";
@@ -30,6 +40,24 @@ const DESCRIPTION_MAX = 300;
 const SUMMARY_MAX = 80;
 
 const cut = (s: string, max: number) => (s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`);
+
+/** Both the offline export and the schema copied into a hosted GPT can contain caller notes. */
+export function hasOpenApiCredentials(site: Site, text: string): boolean {
+  const session = loadSession(site.name);
+  const reads = site.operations.filter((op) => op.readOnly).slice(0, MAX_OP_PATHS);
+  const pages = [...reads.flatMap((op) => opPages(op)), ...(session.pages ?? [])];
+  const live = credentialsOf(besideOrigins(session, [site.baseUrl, ...reads.flatMap(opUrls)], pages));
+  const own = [site, ...reads].flatMap(ownTexts);
+  // Check args before schema wrapping splits tokens that the cookie-part scan recognizes on their own.
+  return (
+    scanSecrets(
+      reads.map(({ params }) => ({ params })),
+      live,
+      undefined,
+      own,
+    ).secrets.length > 0 || serializedCredentialHits(text, live, own).length > 0
+  );
+}
 
 /** A REST answer's `nextRequest` (serve.ts `withNextRequest`): the endpoint that takes the next step. */
 const NEXT_REQUEST: JsonSchema = {
@@ -61,12 +89,15 @@ export function opResponseSchema(op: Operation): JsonSchema {
 }
 
 /** `<site>__<op>` with anything outside [A-Za-z0-9_] as `_`, made unique with a numbered suffix. */
-function operationIds() {
+function operationIds(max = Infinity) {
   const used = new Set<string>();
   return (raw: string) => {
     const base = raw.replace(/[^A-Za-z0-9_]/g, "_");
-    let id = base;
-    for (let n = 2; used.has(id); n++) id = `${base}_${n}`;
+    let id = base.slice(0, max);
+    for (let n = 2; used.has(id); n++) {
+      const suffix = `_${n}`;
+      id = base.slice(0, max - suffix.length) + suffix;
+    }
     used.add(id);
     return id;
   };
@@ -119,12 +150,21 @@ export interface OpenApiOptions {
   learn: boolean;
   /** the sites whose reads get a concrete path; default every installed site */
   sites?: string[];
+  /** A private GPT gets only the concrete reads and their continuation endpoints. */
+  chatgpt?: boolean;
 }
 
 /** The document: generic endpoints from the tools' own schemas, and the installed reads as paths. */
 export function openApiDocument(tools: Toolset, o: OpenApiOptions): JsonSchema {
   const callProps = (tools.schema("call_operation")?.properties ?? {}) as Record<string, JsonSchema>;
   const view = callProps.view ?? { type: "object" };
+  // The generic predicate array has untyped object items that GPT Actions cannot describe.
+  const actionView = o.chatgpt
+    ? {
+        type: "object",
+        properties: Object.fromEntries(Object.entries(view.properties ?? {}).filter(([key]) => key !== "where")),
+      }
+    : view;
   const writeProps = (tools.schema("call_write_operation")?.properties ?? {}) as Record<string, JsonSchema>;
   const watch = Object.fromEntries(WATCH_KEYS.flatMap((k) => (callProps[k] ? [[k, callProps[k]]] : [])));
   const writeBody: JsonSchema = {
@@ -143,9 +183,9 @@ export function openApiDocument(tools: Toolset, o: OpenApiOptions): JsonSchema {
   const result = { $ref: "#/components/schemas/CallResult" };
   const site = pathParam("site", "a site name from GET /v1/sites");
   const op = pathParam("op", "an operation name from GET /v1/sites/{site}");
-  const id = operationIds();
+  const id = operationIds(o.chatgpt ? 64 : Infinity);
 
-  const paths: Record<string, Record<string, unknown>> = {
+  const paths: Record<string, Record<string, JsonSchema>> = {
     "/v1/health": {
       get: {
         operationId: id("health"),
@@ -247,6 +287,7 @@ export function openApiDocument(tools: Toolset, o: OpenApiOptions): JsonSchema {
           queryParam("limit", { type: "integer" }, "the first n items; -n the last n"),
           queryParam("fields", { type: "string" }, "comma-separated paths to pick per item"),
           queryParam("maxChars", { type: "integer" }, "JSON data budget"),
+          queryParam("format", { type: "string", enum: ["json"] }, "page through serialized JSON"),
         ],
         responses: { "200": json(rest(getResultSchema())), ...errors },
       },
@@ -284,6 +325,10 @@ export function openApiDocument(tools: Toolset, o: OpenApiOptions): JsonSchema {
       },
     };
 
+  if (o.chatgpt) {
+    for (const path of Object.keys(paths))
+      if (path !== "/v1/jobs/{jobId}" && path !== "/v1/results/{resultId}") delete paths[path];
+  }
   let left = MAX_OP_PATHS;
   for (const name of o.sites?.length ? o.sites : listSites()) {
     const s = specOf(name);
@@ -308,7 +353,14 @@ export function openApiDocument(tools: Toolset, o: OpenApiOptions): JsonSchema {
           description: cut(description, DESCRIPTION_MAX),
           requestBody: body({
             type: "object",
-            properties: { args: inputSchema(operation, { stripExamples: true }), view, maxTier: MAX_TIER, ...watch },
+            properties: {
+              ...(!o.chatgpt || operation.params.length
+                ? { args: inputSchema(operation, { stripExamples: true }) }
+                : {}),
+              view: actionView,
+              maxTier: MAX_TIER,
+              ...(!o.chatgpt && watch),
+            },
             ...(hasRequired ? { required: ["args"] } : {}),
             additionalProperties: false,
           }),
@@ -318,6 +370,17 @@ export function openApiDocument(tools: Toolset, o: OpenApiOptions): JsonSchema {
     }
   }
 
+  // Keep the import small. The full response schema repeated for every read can dwarf the inputs.
+  if (o.chatgpt) {
+    for (const item of Object.values(paths)) {
+      const action = item.post ?? item.get!;
+      action.responses = {
+        "200": {
+          description: "JSON with ok, class and data. For pending use getJob with job. For more use getResult.",
+        },
+      };
+    }
+  }
   return {
     openapi: "3.1.0",
     info: {
@@ -330,14 +393,16 @@ export function openApiDocument(tools: Toolset, o: OpenApiOptions): JsonSchema {
     paths,
     components: {
       securitySchemes: { bearer: { type: "http", scheme: "bearer" } },
-      schemas: {
-        CallResult: rest(callResultSchema()),
-        Error: {
-          type: "object",
-          required: ["ok", "error"],
-          properties: { ok: { type: "boolean", const: false }, error: { type: "string" } },
-        },
-      },
+      schemas: o.chatgpt
+        ? {}
+        : {
+            CallResult: rest(callResultSchema()),
+            Error: {
+              type: "object",
+              required: ["ok", "error"],
+              properties: { ok: { type: "boolean", const: false }, error: { type: "string" } },
+            },
+          },
     },
   };
 }

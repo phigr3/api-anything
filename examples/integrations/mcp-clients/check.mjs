@@ -25,6 +25,8 @@ function entryOf(file) {
   // VS Code's mcp.json says "servers"; the rest say "mcpServers"
   const entry = (json.mcpServers ?? json.servers)?.["api-anything"];
   if (!entry) throw new Error('no "api-anything" entry under mcpServers or servers');
+  if (file === "copilot.json" && (entry.type !== "local" || !entry.tools?.includes("*")))
+    throw new Error("Copilot CLI needs a local server with its tools enabled");
   return entry;
 }
 

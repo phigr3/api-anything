@@ -58,7 +58,8 @@ beforeEach(() => {
   // setup names a command with the case PATHEXT gives its ending
   if (win) process.env.PATHEXT = ".exe;.cmd";
   process.env.API_ANYTHING_HOME = join(home, ".api-anything");
-  for (const name of ["CODEX_HOME", "HERMES_HOME", "APPDATA", "XDG_CONFIG_HOME"]) delete process.env[name];
+  for (const name of ["CODEX_HOME", "COPILOT_HOME", "HERMES_HOME", "APPDATA", "XDG_CONFIG_HOME"])
+    delete process.env[name];
 });
 afterEach(() => {
   for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
@@ -505,6 +506,65 @@ const answered = (r: { code: number; stdout: string; stderr: string }) => ({
   out: JSON.parse(r.stdout.trim().split("\n").at(-1)!) as Record<string, unknown>,
 });
 const cli = async (...args: string[]) => answered(await runCli(process.env.API_ANYTHING_HOME!, args, cliEnv()));
+
+test("Copilot CLI gets its user MCP config and skill, separate from VS Code", async () => {
+  assert.equal(paths.copilotJson(), join(home, ".copilot", "mcp-config.json"));
+  process.env.COPILOT_HOME = join(home, "other copilot");
+  assert.deepEqual(detect(), []);
+  const file = join(process.env.COPILOT_HOME, "mcp-config.json");
+  const before = JSON.stringify({ mcpServers: { other: { command: "other" } } });
+  write(file, before);
+  assert.deepEqual(detect(), ["copilot"]);
+  const dry = await setup({ agents: ["all"], dryRun: true });
+  assert.equal(dry.agents[0]?.mcp, "would add");
+  assert.equal(read(file), before);
+  assert.ok(!existsSync(paths.copilotSkill()));
+  const r = await setup({ agents: ["copilot"], share: false });
+  assert.equal(r.agents[0]?.mcp, "added");
+  assert.deepEqual(json(file).mcpServers, {
+    other: { command: "other" },
+    "api-anything": { type: "local", tools: ["*"], ...SHELL },
+  });
+  assert.equal(read(`${file}.bak-api-anything`), before);
+  assert.ok(!existsSync(paths.vscodeJson()));
+  skillAt(join(process.env.COPILOT_HOME, "skills", "api-anything"));
+  assert.equal((await setup({ agents: ["copilot"] })).agents[0]?.mcp, "unchanged");
+  const pinned = await setup({ agents: ["copilot"], pin: true });
+  assert.equal(pinned.agents[0]?.pinned, VERSION);
+  assert.deepEqual(configPins(), [{ agent: "copilot", file, pinned: VERSION }]);
+  const custom = JSON.stringify({ mcpServers: { "api-anything": { type: "http", url: "https://example.org" } } });
+  write(file, custom);
+  assert.equal((await setup({ agents: ["copilot"], pin: true })).agents[0]?.mcp, "kept");
+  assert.equal(read(file), custom);
+});
+
+test("--from-here starts this CLI for Codex and both Copilot clients and preserves custom choices", async () => {
+  assert.equal((await cli("setup", "--agents", "codex", "--from-here", "--pin")).code, 1);
+  assert.equal((await cli("setup", "--share-only", "--no-share", "--from-here")).code, 1);
+  assert.ok(!existsSync(paths.codexToml()));
+  const mine = { type: "local", tools: ["list_sites"], env: { KEEP: "yes" } };
+  write(paths.copilotJson(), JSON.stringify({ mcpServers: { "api-anything": { ...SERVER, ...mine } } }));
+  const args = ["setup", "--agents", "copilot,codex,vscode", "--from-here", "--no-share"];
+  const r = await cli(...args);
+  assert.equal(r.code, 0, r.stderr);
+  const local = json(paths.copilotJson()).mcpServers["api-anything"];
+  assert.equal(local.command, process.execPath);
+  assert.deepEqual(local.args.slice(-2), [join(ROOT, "src", "cli.ts"), "mcp"]);
+  const run = { command: local.command, args: local.args };
+  assert.deepEqual(local, { ...mine, ...run });
+  assert.deepEqual(json(paths.vscodeJson()).servers["api-anything"], { type: "stdio", ...run });
+  const toml = read(paths.codexToml());
+  assert.ok(toml.includes(JSON.stringify(process.execPath)) && toml.includes(JSON.stringify(local.args.at(-2))));
+  const repeat = await cli(...args);
+  assert.deepEqual(
+    (repeat.out.agents as { mcp: string }[]).map((a) => a.mcp),
+    ["unchanged", "unchanged", "unchanged"],
+  );
+  assert.deepEqual(
+    (await setup({ agents: ["copilot", "codex"] })).agents.map((a) => a.mcp),
+    ["kept", "kept"],
+  );
+});
 
 test("CLI setup: --dry-run, --yes, --no-share, and no answer without a TTY", async () => {
   write(paths.cursorJson(), "{}");

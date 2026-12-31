@@ -26,11 +26,35 @@ npx -y api-anything mcp --print-config
 ```
 
 It prints a Cursor/Claude Desktop JSON entry, the `mcp_servers` entry for Hermes, and add commands for
-Claude Code, Codex, Gemini CLI and VS Code. The JSON entry works as is for the clients below that use
+Claude Code, Codex, GitHub Copilot CLI, Gemini CLI and VS Code. The JSON entry works as is for the clients below that use
 `mcpServers`. Flags you pass (`--allow-writes`, `--sites goodreads`) go into the entry, and so do
 `API_ANYTHING_HOME` and `API_ANYTHING_BROWSER` when you have them set.
 
 After `npm install -g api-anything`, the command is `api-anything mcp`, without `npx -y`.
+
+## Codex, Copilot and ChatGPT from this fork
+
+Run `npm ci` in the checkout to build it. A prebuilt distribution already contains `dist/cli.js`.
+Choose one command below or combine the names with commas. Add `--dry-run` to preview changes.
+
+| Client | Command | Verify after restarting |
+|---|---|---|
+| Codex CLI, IDE or desktop using the same local config | `node dist/cli.js setup --from-here --agents codex` | `codex mcp get api-anything` |
+| GitHub Copilot CLI | `node dist/cli.js setup --from-here --agents copilot` | `copilot mcp get api-anything` |
+| GitHub Copilot Chat in VS Code | `node dist/cli.js setup --from-here --agents vscode` | Run **MCP: List Servers** in the Command Palette |
+| ChatGPT custom GPT | [Set up GPT Actions](SERVE.md#chatgpt-actions) | Test one action in the private GPT editor |
+
+`--from-here` stores the absolute paths to Node and this CLI. Rebuild with `npm run build` after
+editing the checkout and restart the agent. Keep that folder in place. Avoid temporary npx
+directories. Setup preserves custom entries, including a direct launch from another folder.
+If setup reports a custom entry, inspect it before replacing it. The CLI's `status` labels direct
+launches as `custom`. Use `mcp --print-config` for the exact command and optional flags.
+
+GitHub Copilot CLI reads `mcpServers` in `$COPILOT_HOME/mcp-config.json` (default
+`~/.copilot/mcp-config.json`). Its personal skill goes under the same home's `skills/api-anything/`.
+See the [Copilot CLI example](../examples/integrations/mcp-clients/copilot.json) for the published package format.
+VS Code uses its own `servers` config. These steps configure the local clients. Cloud agents run
+in separate environments and need the server installed where they execute.
 
 ## Claude Code
 

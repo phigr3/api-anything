@@ -24,6 +24,7 @@ replaces itself with the server, so no npm process stays behind ([what it looks 
 |---|---|---|
 | Claude Code | `claude mcp add --scope user api-anything -- <entry>`, else `~/.claude.json` `mcpServers` | `~/.claude/skills/api-anything/` |
 | Codex | `codex mcp add api-anything -- <entry>`, else `~/.codex/config.toml` `[mcp_servers.api-anything]` | `~/.agents/skills/api-anything/` |
+| GitHub Copilot CLI (`copilot`) | `~/.copilot/mcp-config.json` under `mcpServers`. Honors `COPILOT_HOME`. | `~/.copilot/skills/api-anything/` |
 | Cursor | `~/.cursor/mcp.json` `mcpServers` | `~/.agents/skills/api-anything/` |
 | Claude Desktop | `claude_desktop_config.json` `mcpServers` (macOS: `~/Library/Application Support/Claude/`, Linux: `~/.config/Claude/`, Windows: `%APPDATA%\Claude\`) | none: it takes skills only as an upload in its settings |
 | Hermes | its home's `config.yaml`, the top-level `mcp_servers` block (home: `$HERMES_HOME`, else `~/.hermes`); edited only in the plain 2-space form, else the entry is printed to add by hand | `~/.hermes/skills/api-anything/` |
@@ -64,6 +65,7 @@ Flags:
 |---|---|
 | `--dry-run` | prints what would change, and changes nothing |
 | `--agents claude-code,codex,...` | connects these agents only, found or not; `all` is every one found but Hermes |
+| `--from-here` | uses absolute paths to the current Node and CLI files. Use this to run an unpublished fork from a persistent directory. Incompatible with `--pin`. |
 | `--yes` | answers the sharing question yes without asking |
 | `--no-share` | answers it no (and turns verification off) |
 | `--verify`, `--no-verify` | background verification on or off; it needs sharing on |
@@ -147,7 +149,7 @@ books and reviews ([how it was explored, tested and compared](../bench/explore/R
 
 ## Other clients and flags
 
-`setup` covers Claude Code, Codex, Cursor, Claude Desktop, Hermes, Gemini CLI and VS Code. For any
+`setup` covers Claude Code, Codex, GitHub Copilot CLI, Cursor, Claude Desktop, Hermes, Gemini CLI and VS Code. For any
 other client, to connect one by hand, or when a client can't find `api-anything` or `node`, see
 [CLIENTS.md](CLIENTS.md). For the Vercel AI SDK, LangChain.js, the OpenAI Agents SDK and other
 frameworks, see [INTEGRATIONS.md](INTEGRATIONS.md).

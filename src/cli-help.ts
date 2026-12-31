@@ -377,12 +377,12 @@ export const HELP: Readonly<Record<string, string>> = {
   --wait          how long a call runs before it answers with a job, and how long get_job waits
                   (default 25s). A shorter one, such as 10s, suits a client whose tool calls time out
                   sooner: the job comes back in time, and the call keeps running
-  --print-config  print the command or config entry that adds this server to Claude Code, Codex,
+  --print-config  print the command or config entry that adds this server to Claude Code, Codex, Copilot CLI,
                   Gemini CLI, VS Code, Cursor and Claude Desktop, with absolute paths and the other
                   flags given, instead of serving
   --pin           with --print-config: the npx form pinned to this version (api-anything@<version>)
   --no-learn      hide learn_site`,
-  serve: `api-anything serve [--host 127.0.0.1] [--port 8787] [--allow-writes] [--sites a,b] [--files-dir <dir>] [--no-learn] [--cors <origin>]... [--public-url <url>] [--max-concurrent 8] [--wait <duration>] [--print-config]
+  serve: `api-anything serve [--host 127.0.0.1] [--port 8787] [--allow-writes] [--sites a,b] [--files-dir <dir>] [--no-learn] [--cors <origin>]... [--public-url <url>] [--max-concurrent 8] [--wait <duration>] [--chatgpt] [--print-config]
   Serves the MCP tools over HTTP, for clients that cannot start a process (n8n, Make, Zapier, Dify,
   Postman, a custom GPT, any HTTP client): MCP over Streamable HTTP at /mcp, JSON endpoints under /v1
   that answer as the library's call() does (data as records), and an OpenAPI 3.1 document at
@@ -394,6 +394,10 @@ export const HELP: Readonly<Record<string, string>> = {
   --host        the address to listen on; default 127.0.0.1. Anything but loopback lets other
                 machines try the token: it warns
   --port        default 8787; 0 picks a free port
+  --chatgpt     private GPT Actions for the reads selected by --sites (up to 28). Requires a public
+                HTTPS origin in --public-url. Disables MCP, learning, file saves and writes. Uses
+                API_ANYTHING_CHATGPT_TOKEN or ~/.api-anything/chatgpt-token. With --print-config,
+                writes just the OpenAPI schema to stdout. See docs/SERVE.md for setup in ChatGPT.
   --allow-writes  serve POST /v1/write/{site}/{op} and call_write_operation
   --sites a,b   MCP: each op of these sites as a tool of its own; OpenAPI: per-op paths for these
                 sites only (default every installed site, at most 300 paths)
@@ -408,13 +412,13 @@ export const HELP: Readonly<Record<string, string>> = {
   --wait        how long a call runs before it answers with a job, and how long GET /v1/jobs/<id>
                 and get_job wait (default 25s)
   --print-config  print curl, MCP-over-HTTP and n8n examples instead of serving`,
-  setup: `api-anything setup [--agents <list> | --agents all] [--yes | --no-share] [--verify | --no-verify] [--local-only | --no-local-only] [--pin] [--share-only] [--dry-run]
-  Connects the MCP server (found with npx at each start) to the agents you choose: Claude Code, Codex,
-  Cursor, Claude Desktop, Hermes, Gemini CLI, VS Code. On a terminal with no --agents it lists the
+  setup: `api-anything setup [--agents <list> | --agents all] [--yes | --no-share] [--verify | --no-verify] [--local-only | --no-local-only] [--pin | --from-here] [--share-only] [--dry-run]
+  Connects the MCP server (npx by default) to your choice of Claude Code, Codex, GitHub Copilot CLI,
+  Cursor, Claude Desktop, Hermes, Gemini CLI and VS Code. On a terminal with no --agents it lists the
   agents found and asks once which to connect (Enter = all of them). Hermes, an always-on gateway, is
   never in that list: name it with --agents hermes. With no terminal and no --agents it connects
   none, and prints the command that connects each agent found. Installs the skill for Claude Code
-  (~/.claude/skills), for Hermes (~/.hermes/skills) and for Codex, Cursor, Gemini CLI and VS Code
+  (~/.claude/skills), Copilot CLI (~/.copilot/skills), Hermes (~/.hermes/skills), Codex, Cursor, Gemini CLI and VS Code
   (~/.agents/skills); Claude Desktop takes skills only by upload. Checks for a Chromium browser, makes
   this install's key, and asks whether to help build the shared catalog (Enter = yes), then, after a
   yes, whether an idle server may test new shared operations from your network (Enter = no). Other
@@ -423,7 +427,10 @@ export const HELP: Readonly<Record<string, string>> = {
   (npx no longer stays running beside the server), keeping its env and pin. Afterwards, any command (the MCP server
   included) updates a skill copy setup installed when a newer api-anything runs, unless the copy was edited.
   --agents       connect these agents only, found or not (claude-code,codex,cursor,claude-desktop,hermes,
-                 gemini,vscode). all: every one found but Hermes (all,hermes adds it)
+                 gemini,vscode,copilot). Use copilot for GitHub Copilot CLI and vscode for Copilot Chat.
+                 all: every one found but Hermes (all,hermes adds it)
+  --from-here    launch this copy with absolute paths to Node and the CLI. Keep both in place.
+                 Use from a checkout or persistent install. Cannot be combined with --pin.
   --yes          share: answer the sharing question yes without asking
   --no-share     do not share or report; answer it no (verification goes off too)
   --verify       let an idle MCP server test up to 20 new shared operations a day from your network,
@@ -465,7 +472,7 @@ export const HELP: Readonly<Record<string, string>> = {
 export const usage = (version: string) =>
   `api-anything ${version}: turn a website into operations an agent can call.
 
-  api-anything setup [--agents claude-code,...] [--yes | --no-share] [--verify] [--local-only] [--pin] [--dry-run]
+  api-anything setup [--agents claude-code,...] [--yes | --no-share] [--verify] [--local-only] [--pin | --from-here] [--dry-run]
   api-anything learn <url-template> --args k=v --args2 k=v --args3 k=v
   api-anything login <site|url> [--profile ... | --window | --cookies <file>]
   api-anything logout <site> | sessions [site]
@@ -488,5 +495,6 @@ export const usage = (version: string) =>
   api-anything stats [--days n] [--card]
   api-anything mcp [--allow-writes] [--sites a,b] [--print-config]
   api-anything serve [--host 127.0.0.1] [--port 8787] [--allow-writes] [--cors <origin>]
+  api-anything serve --chatgpt --sites <list> --public-url https://<host> [--print-config]
 
 api-anything <command> --help for details. Data lives in ~/.api-anything (API_ANYTHING_HOME overrides).`;

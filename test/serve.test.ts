@@ -717,6 +717,82 @@ function fits(doc: Doc, s: Doc, v: unknown): boolean {
   return true;
 }
 
+test("ChatGPT has a separate default key even when the ordinary server uses an environment token", () => {
+  const normal = process.env.API_ANYTHING_TOKEN;
+  const actions = process.env.API_ANYTHING_CHATGPT_TOKEN;
+  try {
+    process.env.API_ANYTHING_TOKEN = "private-local-server";
+    delete process.env.API_ANYTHING_CHATGPT_TOKEN;
+    const first = serveToken(true);
+    assert.equal(first.file, join(home, "chatgpt-token"));
+    onlyOwner(first.file!);
+    assert.notEqual(first.token, serveToken().token);
+    assert.deepEqual(serveToken(true), first);
+    process.env.API_ANYTHING_CHATGPT_TOKEN = "separate-gpt-token";
+    assert.deepEqual(serveToken(true), { token: "separate-gpt-token" });
+    assert.equal(serveToken().token, "private-local-server");
+  } finally {
+    if (normal === undefined) delete process.env.API_ANYTHING_TOKEN;
+    else process.env.API_ANYTHING_TOKEN = normal;
+    if (actions === undefined) delete process.env.API_ANYTHING_CHATGPT_TOKEN;
+    else process.env.API_ANYTHING_CHATGPT_TOKEN = actions;
+  }
+});
+
+test("ChatGPT enforces the exact reads advertised in its schema and only pages its own answers", async () => {
+  const publicUrl = "https://actions.example.org";
+  const s = await started({ sites: [SITE], chatgpt: true, publicUrl });
+  const other = await started();
+  try {
+    assert.equal((await http(s, "GET", "/openapi.json", { auth: false })).status, 401);
+    const doc = (await http(s, "GET", "/openapi.json", { headers: { host: "actions.example.org" } })).body;
+    assert.deepEqual(openApiProblems(doc), []);
+    assert.deepEqual(doc.servers, [{ url: publicUrl }]);
+    assert.deepEqual(doc.security, [{ bearer: [] }]);
+    assert.deepEqual(Object.keys(doc.paths).sort(), [
+      "/v1/call/fx/items",
+      "/v1/call/fx/user",
+      "/v1/jobs/{jobId}",
+      "/v1/results/{resultId}",
+    ]);
+    assert.ok(!JSON.stringify(doc).includes(TOKEN));
+    const body = { args: { name: "fern" } };
+    const schema = doc.paths["/v1/call/fx/user"].post.requestBody.content["application/json"].schema;
+    assert.ok(fits(doc, schema, body));
+    assert.ok(!JSON.stringify(schema).includes("alice"));
+    assert.equal((await http(s, "POST", "/v1/call/fx/user", { auth: false, body })).status, 401);
+    assert.equal((await http(s, "POST", "/v1/call/fx/user", { body })).body.ok, true);
+    assert.equal((await http(s, "POST", "/v1/call/fx/user", { body: { ...body, watch: "test" } })).status, 400);
+    for (const path of [
+      "/mcp",
+      "/v1/sites",
+      "/v1/sites/fx",
+      "/v1/find?q=foo",
+      "/v1/batch",
+      "/v1/learn",
+      "/v1/write/fx/order",
+      "/v1/call/fx/order",
+      "/v1/call/goodreads/searchBooks",
+      "/v1/call/fx/notListed",
+    ]) {
+      for (const method of ["GET", "POST"])
+        assert.equal(
+          (await http(s, method, path, method === "GET" ? {} : { body: {} })).status,
+          404,
+          `${method} ${path}`,
+        );
+    }
+    const cut = (server: Served) => http(server, "POST", "/v1/call/fx/items", { body: { view: { maxChars: 256 } } });
+    const foreign = (await cut(other)).body;
+    assert.equal((await http(s, "GET", foreign.nextRequest.path)).status, 404);
+    const own = (await cut(s)).body;
+    assert.equal((await http(s, "GET", own.nextRequest.path)).body.ok, true);
+  } finally {
+    await other.close();
+    await s.close();
+  }
+});
+
 test("serve: /openapi.json is a well-formed OpenAPI 3.1 document, and its per-op paths call as declared", async () => {
   const s = await started();
   try {

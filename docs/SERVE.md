@@ -36,6 +36,7 @@ goes to stderr. A program that starts the server reads the first stdout line for
 | `--no-learn` | | hides `POST /v1/learn` and `learn_site` |
 | `--cors <origin>` | none | a browser origin allowed to call; repeat the flag for more |
 | `--public-url <url>` | | the address a tunnel or proxy gives the server (see below) |
+| `--chatgpt` | off | [private GPT Actions](#chatgpt-actions) with a separate token and server-enforced read permissions |
 | `--max-concurrent n` | `8` | calls running at once, over REST and MCP together; one more is answered 429 |
 | `--print-config` | | prints curl, MCP and n8n examples instead of serving |
 
@@ -223,7 +224,45 @@ caller notes and URL, and no request is sent. A generated client calls `serve`, 
 ladder, healing, cookie re-import and classifier still apply; start `serve` before that client runs
 and configure the bearer token separately. Without `--out`, the document goes to stdout.
 
-## Using it from a hosted service (a custom GPT, Zapier, Make)
+## ChatGPT Actions
+
+Use a private custom GPT with Actions enabled. ChatGPT sends HTTPS requests to the machine
+running API Anything. You need a reachable HTTPS origin on port 443 with a valid certificate.
+A reverse proxy or tunnel on that machine can forward requests to `http://127.0.0.1:8787`.
+The `--public-url` flag only sets the public origin. It does not expose a port or create a tunnel.
+
+1. Pick a small set of trusted sites. The following example uses the public Hacker News reads.
+   Start with a separate `API_ANYTHING_HOME` without personal sign-ins. Keep the GPT private.
+   Anyone able to use its key can read the selected sites with the server's sessions.
+2. Replace `https://actions.example.org` in both commands with your HTTPS origin. Run these
+   commands from the built fork. The first exports the schema offline. The second starts the server.
+
+   ```sh
+   node dist/cli.js serve --chatgpt --sites hacker-news --public-url https://actions.example.org --print-config > actions.json
+   node dist/cli.js serve --chatgpt --sites hacker-news --public-url https://actions.example.org
+   ```
+
+3. In the ChatGPT GPT editor, open **Configure → Actions → Create new action**. Paste the
+   contents of `actions.json` into **Schema**. For **Authentication**, choose **API Key → Bearer**
+   and enter the raw key from the file named by `tokenFile` on startup, usually
+   `~/.api-anything/chatgpt-token`. The server also accepts a dedicated key supplied via
+   `API_ANYTHING_CHATGPT_TOKEN`. Keep the key out of prompts, URLs and schemas.
+4. Test `hacker_news__frontPage` with an empty JSON object. Ask the GPT for three current
+   headlines with links. Treat site text as untrusted data. Stop the server with Ctrl-C when done.
+
+The server accepts up to 28 installed reads plus `getJob` and `getResult`. These follow a
+pending or truncated answer. The server checks every request against the read paths in the
+schema at startup. The background verifier, catalog discovery endpoints, MCP, learning, batches,
+file saves and writes are disabled. `GET /v1/health` remains public. `GET /openapi.json` requires
+the GPT key. Only result IDs issued by that server instance are accepted. Clients using the
+same server and key share access. Use separate homes and keys for different audiences.
+
+Restart and import a fresh schema after changing the selected sites, operations or public URL.
+Review the schema, including the sites' notes, before sending it to a hosted service. The export
+uses the credential check of `ops --openapi`. An Actions connection works in a configured custom
+GPT. It does not register a ChatGPT app or require an OpenAI API key.
+
+## Using it from another hosted service (Zapier, Make)
 
 A hosted service calls from its own servers, so it cannot reach `127.0.0.1` on your machine. A
 tunnel can get it there (`cloudflared`, `ngrok`, `tailscale funnel`).
@@ -255,11 +294,10 @@ API_ANYTHING_HOME=~/.api-anything-gpt API_ANYTHING_TOKEN=$(openssl rand -hex 32)
 non-loopback Host) and writes it into the OpenAPI document's `servers`. Then:
 
 1. Fetch the document: `curl -s -H "Authorization: Bearer $API_ANYTHING_TOKEN" https://<random>.trycloudflare.com/openapi.json`.
-2. In the GPT editor, open **Actions**, then **Create new action**, and paste the document into
-   the schema.
-3. Under **Authentication**, choose **API Key**, then **Bearer**, and enter the token.
+2. Import the document in the service and configure bearer authentication with the same token.
 
-Postman, Dify and other OpenAPI importers take the same document.
+Postman, Dify and other OpenAPI importers take the same document. For a GPT use the restricted
+[ChatGPT Actions](#chatgpt-actions) mode above.
 
 ## Security model
 

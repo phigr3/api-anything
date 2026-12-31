@@ -47,7 +47,11 @@ From the MCP tools, `list_sites` lists bundled sites, `list_operations` lists a 
 
 ## 4. Optional: setup for other agents
 
-`npx -y api-anything setup` can connect Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI, and VS Code. Name the agent with `--agents`. Ask the user before connecting anything, and before sharing learned public operations with the shared catalog (`--yes` or `--no-share`). Hermes is an always-on gateway: connect it only if the user asks for it by name. Full agent instructions are in [INSTALL.md](INSTALL.md).
+For this fork use `node dist/cli.js setup --from-here --agents <agent>` from a persistent build.
+Use `copilot` for GitHub Copilot CLI, `vscode` for Copilot Chat in VS Code and `codex` for Codex.
+Setup also supports Claude Code, Cursor, Claude Desktop and Gemini CLI. Ask the user before
+connecting anything and before sharing learned public operations (`--yes` or `--no-share`).
+Connect Hermes only if the user asks for it by name. Full instructions are in [INSTALL.md](INSTALL.md).
 
 ## Notes
 

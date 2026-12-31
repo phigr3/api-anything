@@ -341,6 +341,41 @@ describe("flags and command names", () => {
     }
   });
 
+  test("ChatGPT prints a private GPT Actions schema offline and rejects unsafe combinations", async () => {
+    const start = ["serve", "--chatgpt", "--print-config"];
+    const sites = ["--sites", "plain,hacker-news"];
+    const origin = ["--public-url", "https://actions.example.org"];
+    const r = await cliWithEnv({ API_ANYTHING_CHATGPT_TOKEN: "private-value" }, ...start, ...sites, ...origin);
+    assert.equal(r.code, 0, r.stderr);
+    const doc = JSON.parse(r.stdout);
+    assert.equal(doc.openapi, "3.1.0");
+    assert.equal(doc.servers[0].url, origin[1]);
+    assert.ok(doc.paths["/v1/call/hacker-news/frontPage"]);
+    assert.ok(Object.keys(doc.paths).some((p) => p.startsWith("/v1/call/plain/")));
+    assert.ok(!doc.paths["/v1/call/{site}/{op}"]);
+    assert.doesNotMatch(r.stdout, /private-value/);
+    for (const extra of [
+      sites,
+      origin,
+      [...sites, ...origin, "--allow-writes"],
+      [...sites, ...origin, "--files-dir", HOME],
+      ...[
+        "http://example.org",
+        "https://localhost",
+        "https://[::1]",
+        "https://127.0.0.1",
+        "https://user:private-value@example.org",
+        "https://example.org/?private-value",
+        "https://example.org/subpath",
+      ].map((url) => [...sites, "--public-url", url]),
+    ]) {
+      const bad = await cli(...start, ...extra);
+      assert.equal(bad.code, 1, JSON.stringify(extra));
+      assert.doesNotMatch(bad.stdout + bad.stderr, /private-value/);
+    }
+    assert.ok(!existsSync(join(HOME, "chatgpt-token")));
+  });
+
   test("ops --openapi refuses a live credential in the exported notes", async (t) => {
     const home = mkdtempSync(join(tmpdir(), "api-anything-openapi-"));
     t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -351,6 +386,19 @@ describe("flags and command names", () => {
     writeFileSync(join(home, "sessions", "plain.json"), JSON.stringify({ values: { token: secret } }));
     writeFileSync(join(home, "sites", "plain.md"), `Notes contain ${secret}\n`);
     const r = await cliAt(home, "ops", "plain", "--openapi");
+    const gpt = await cliAt(
+      home,
+      "serve",
+      "--chatgpt",
+      "--sites",
+      "plain",
+      "--public-url",
+      "https://actions.example.org",
+      "--print-config",
+    );
+    assert.equal(gpt.code, 1);
+    assert.match(JSON.parse(gpt.stdout).error, /live credentials in the OpenAPI document/);
+    assert.ok(!(gpt.stdout + gpt.stderr).includes(secret));
     assert.equal(r.code, 1);
     assert.match(JSON.parse(r.stdout).error, /live credentials in the OpenAPI document/);
     assert.ok(!r.stdout.includes(secret) && !r.stderr.includes(secret));
@@ -656,6 +704,7 @@ describe("mcp setup", () => {
     for (const line of [
       /claude mcp add --scope user -e \S+ api-anything -- /,
       /codex mcp add api-anything --env \S+ -- /,
+      /copilot mcp add --env \S+ api-anything -- /,
       /gemini mcp add --scope user -e \S+ api-anything \S+ -- /,
       /code --add-mcp '/,
       /~\/\.cursor\/mcp\.json/,
